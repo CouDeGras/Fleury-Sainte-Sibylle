@@ -1,0 +1,17 @@
+{
+  "name": "ESP32 BLE Explorer",
+  "short_name": "BLE Explorer",
+  "description": "Scan, read, chart and control ESP32 Bluetooth sensors.",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#F8EFE3",
+  "theme_color": "#FDF8F1",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
