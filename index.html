@@ -170,6 +170,15 @@
   /* the block under the tabs: no connector dot, and the corner under a tab is squared off */
   @media (max-width:420px){ .tabs button{padding-left:17px;padding-right:17px} }
 
+  /* on-device logs */
+  .logs-panel .files{margin-top:10px}
+  .logs-panel .filerow{align-items:center;flex-wrap:wrap}
+  .logs-panel .filerow > span:first-child{font:400 12.5px var(--mono)}
+  .logs-panel .filerow > span:last-child{font:inherit;gap:10px;justify-content:flex-end}
+  .logs-panel .progress:empty{display:none}
+  details.raw{margin-top:16px;border-top:1.5px solid var(--ink);padding-top:12px}
+  details.raw > summary{cursor:pointer;font-size:13.5px;opacity:.8}
+
   /* log */
   #log{font:400 11.5px/1.65 var(--mono);max-height:60vh;overflow:auto;white-space:pre-wrap;word-break:break-word;margin:12px 0 0;
     border-top:1.5px solid var(--ink);padding-top:10px}
@@ -252,6 +261,19 @@
         <button id="disconnectBtn" disabled>Disconnect</button>
         <button id="resetBtn" class="small">Clear extra UUIDs</button>
       </div>
+    </section>
+
+    <section class="block b-lilac">
+      <h2>Device clock</h2>
+      <label class="check"><input type="checkbox" id="clockSync" checked> Set the device clock from this phone when connected</label>
+      <label for="clockEvery">Sync again while connected</label>
+      <select id="clockEvery">
+        <option value="0">Only on connect and when the device asks</option>
+        <option value="5">Every 5 minutes</option>
+        <option value="10" selected>Every 10 minutes</option>
+        <option value="30">Every 30 minutes</option>
+      </select>
+      <p class="hint">Devices with a Current Time characteristic get this phone's time. Each sync is an anchor that lets downloaded logs be aligned to real time, including readings taken before the sync.</p>
     </section>
 
     <section class="block b-yellow">
@@ -478,7 +500,7 @@
     0x07:['uint24',3], 0x08:['uint32',4], 0x09:['uint48',6], 0x0A:['uint64',8],
     0x0C:['sint8',1], 0x0D:['sint12',2], 0x0E:['sint16',2], 0x0F:['sint24',3], 0x10:['sint32',4], 0x11:['sint48',6], 0x12:['sint64',8],
     0x14:['float32',4], 0x15:['float64',8], 0x16:['SFLOAT',2], 0x17:['FLOAT',4], 0x18:['duint16',4],
-    0x19:['utf8',0], 0x1A:['utf16',0]
+    0x19:['utf8',0], 0x1A:['utf16',0], 0x1B:['struct',0]
   };
   // Every unit in the Bluetooth SIG Assigned Numbers (units.yaml, 127 entries). Generated, do not hand-edit codes.
   const UNITS = {
@@ -559,6 +581,7 @@
         const s2 = scaled(m, (raw >>> 24) << 24 >> 24); return out(s2.text, s2.num);
       }
       case 0x18: { const a = dv.getUint16(0, true), c = dv.getUint16(2, true); return out(`${a} / ${c}`, a); }
+      case 0x1B: return out(`${b.length} bytes`, NaN, { muted: true });
       case 0x19: case 0x1A: {
         const t = new TextDecoder(pf.fmt === 0x19 ? 'utf-8' : 'utf-16le').decode(b).replace(/\0+$/, '');
         return out(t, /^\s*[-+]?\d*\.?\d+\s*$/.test(t) ? parseFloat(t) : NaN, { isText: true });
@@ -857,6 +880,8 @@
 
   function onDisconnected(){
     notifying.clear();
+    clearInterval(clockTimer); clockTimer = null;
+    failWaiters('disconnected');
     setStatus(`Disconnected from ${device?.name || 'device'}`, 'off');
     log('Device disconnected.', 'warn');
     document.querySelectorAll('#tree .notifyBtn').forEach(b => { b.classList.remove('active'); b.textContent = 'Notify'; });
@@ -871,6 +896,8 @@
   async function discover(){
     const tree = $('#tree');
     tree.textContent = '';
+    found = {}; deviceBootId = null; lastSync = null;
+    document.querySelector('.logs-panel')?.remove();
     notifying.clear();
     autoNotifyList = [];
     rerenderers = [];
@@ -903,7 +930,15 @@
       catch (e) { if (e.name !== 'NotFoundError') log(`getCharacteristics(${svc.uuid}) failed: ${errMsg(e)}`, 'err'); }
 
       if (!chars.length){ details.append(el('div', {class:'chr'}, 'No characteristics in this service.')); continue; }
-      for (const c of chars) details.append(await buildChar(svc, c));
+      let raw = null;
+      for (const c of chars){
+        found[c.uuid] = c;
+        const box = await buildChar(svc, c);
+        if (PROTOCOL_CHARS.has(c.uuid)){
+          if (!raw){ raw = el('details', {class:'raw'}, el('summary', {}, 'Raw log-transfer characteristics')); details.append(raw); }
+          raw.append(box);
+        } else details.append(box);
+      }
     }
 
     if ($('#autoNotify').checked && autoNotifyList.length){
@@ -913,6 +948,8 @@
         await enable();
       }
     }
+    await setupClock();
+    await setupLogs();
   }
 
   async function buildChar(svc, c){
@@ -940,6 +977,7 @@
       pf = parsePF(bytesOf(await gatt(() => d.readValue())));
       if (pf && !pf.known) log(`${userDesc || charName(c.uuid)}: ${pf.type} isn't supported, values will be guessed.`, 'warn');
     } catch { /* no presentation format descriptor */ }
+    const isStruct = !!(pf && pf.fmt === 0x1B);
     const decode = dv => {
       const b = bytesOf(dv);
       const h = (pf && decodePF(dv, b, pf)) || headline(dv, b, $('#endian').value !== 'be');
@@ -976,7 +1014,7 @@
       led.classList.remove('blink'); void led.offsetWidth; led.classList.add('blink');
       count++;
       meta.textContent = `${kind} at ${ts()}  ·  ${count} update${count > 1 ? 's' : ''}`;
-      record(kind, svc.uuid, c.uuid, dv, decode);
+      if (!isStruct) record(kind, svc.uuid, c.uuid, dv, decode);
     };
 
     const doRead = async () => {
@@ -1017,7 +1055,7 @@
     };
     if (notifyBtn){
       notifyBtn.addEventListener('click', () => notifying.has(c) ? disableNotify() : enableNotify());
-      autoNotifyList.push(enableNotify);
+      if (!isStruct) autoNotifyList.push(enableNotify);
     }
 
     let writeRow = null;
@@ -1056,7 +1094,7 @@
         [...mode.options].forEach(o => o.textContent = o.value === t ? `${o.value === 'text' ? 'Text' : o.value} (guessed)` : (o.value === 'text' ? 'Text' : o.value === 'hex' ? 'Hex' : o.value));
         mode.value = t; refresh();
       };
-      mode.value = declared ? 'declared' : 'text';
+      mode.value = declared ? 'declared' : isStruct ? 'hex' : 'text';
       refresh();
 
       const send = async () => {
@@ -1100,6 +1138,340 @@
     return box;
   }
 
+  // ---------- CCS811 logger: device clock + on-device log download ----------
+  const UUID = {
+    ctrl:'c8110002-7a1e-4c50-9fd6-8f98eef40101', status:'c8110003-7a1e-4c50-9fd6-8f98eef40101',
+    data:'c8110004-7a1e-4c50-9fd6-8f98eef40101', boot:'c8110005-7a1e-4c50-9fd6-8f98eef40101',
+    uptime:'c8110006-7a1e-4c50-9fd6-8f98eef40101', clockNeeded:'c8110007-7a1e-4c50-9fd6-8f98eef40101',
+    cts:'00002a2b-0000-1000-8000-00805f9b34fb', lti:'00002a0f-0000-1000-8000-00805f9b34fb'
+  };
+  const PROTOCOL_CHARS = new Set([UUID.ctrl, UUID.status, UUID.data]);
+  let found = {};                       // characteristic uuid -> BluetoothRemoteGATTCharacteristic
+  let deviceBootId = null;
+  const liveAnchors = [];               // {bootId, mono, offset}: phone time vs device uptime
+  let clockTimer = null, clockNeededHandler = null, lastSync = null;
+
+  const u32 = (b, o) => (b[o] | (b[o+1] << 8) | (b[o+2] << 16) | (b[o+3] << 24)) >>> 0;
+  const u32le = n => [n & 255, (n >>> 8) & 255, (n >>> 16) & 255, (n >>> 24) & 255];
+  const fmtBytes = n => n == null ? '' : n < 1024 ? `${n} B` : `${(n / 1024).toFixed(1)} KB`;
+  const CRC_TABLE = (() => { const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++){ let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+    return t; })();
+  function crc32(buf){ let c = 0xFFFFFFFF; for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+  function saveBlob(blob, name){
+    const a = el('a', {href: URL.createObjectURL(blob), download: name});
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+
+  // --- clock ("beacon when needed": on connect, when the device asks, and periodically) ---
+  function ctsBytes(d){
+    const y = d.getFullYear();
+    return new Uint8Array([y & 255, y >> 8, d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds(),
+      d.getDay() === 0 ? 7 : d.getDay(), Math.floor(d.getMilliseconds() * 256 / 1000), 0x01]);
+  }
+  async function readAnchor(){
+    const up = found[UUID.uptime];
+    if (!up || deviceBootId == null) return;
+    try {
+      const t0 = Date.now();
+      const v = await gatt(() => up.readValue());
+      const t1 = Date.now();
+      const mono = Number(v.getBigUint64(0, true));
+      liveAnchors.push({ bootId: deviceBootId, mono, offset: (t0 + t1) / 2 - mono });
+    } catch (e){ log('Uptime read failed: ' + errMsg(e), 'warn'); }
+  }
+  async function syncClock(reason){
+    const cts = found[UUID.cts];
+    if (!cts || !device?.gatt.connected || !$('#clockSync').checked) return;
+    try {
+      const lti = found[UUID.lti];
+      if (lti){
+        const q = Math.round(-new Date().getTimezoneOffset() / 15);          // includes DST, so DST field = 0
+        await gatt(() => lti.writeValueWithResponse(new Uint8Array([q & 255, 0])));
+      }
+      let sent;
+      await gatt(() => { sent = new Date(); return cts.writeValueWithResponse(ctsBytes(sent)); });  // build at the last moment
+      lastSync = sent;
+      log(`Device clock set (${reason}): ${sent.toLocaleString([], {hour12:false})}.${String(sent.getMilliseconds()).padStart(3,'0')}`, 'ok');
+      await readAnchor();
+      renderClockLine();
+    } catch (e){ log('Clock sync failed: ' + errMsg(e), 'err'); }
+  }
+  function scheduleClock(){
+    clearInterval(clockTimer); clockTimer = null;
+    const mins = +$('#clockEvery').value;
+    if (mins > 0 && found[UUID.cts]) clockTimer = setInterval(() => syncClock(`every ${mins} min`), mins * 60000);
+  }
+  async function setupClock(){
+    if (found[UUID.boot]){
+      try { deviceBootId = (await gatt(() => found[UUID.boot].readValue())).getUint16(0, true); } catch { deviceBootId = null; }
+    }
+    const need = found[UUID.clockNeeded];
+    if (need){
+      if (clockNeededHandler) need.removeEventListener('characteristicvaluechanged', clockNeededHandler);
+      clockNeededHandler = ev => { if (ev.target.value.getUint8(0)) syncClock('device asked'); };
+      need.addEventListener('characteristicvaluechanged', clockNeededHandler);
+      try { await gatt(() => need.startNotifications()); } catch {}
+    }
+    if (found[UUID.cts]){ await syncClock('connected'); scheduleClock(); }
+    else await readAnchor();
+  }
+
+  // --- log transfer protocol (c8110002/3/4) ---
+  const xfer = { waiters: [], collect: null, onData: null, last: 0, files: [], cache: new Map(), busy: false };
+  function onStatus(ev){
+    const b = new Uint8Array(ev.target.value.buffer.slice(ev.target.value.byteOffset, ev.target.value.byteOffset + ev.target.value.byteLength));
+    xfer.last = Date.now();
+    if (b[0] === 0x11 && xfer.collect) xfer.collect(b);
+    if (b[0] === 0x7F){
+      const why = {1:'storage unavailable', 2:'bad command', 3:'file index changed, list again', 4:'file is gone', 5:'read failed'}[b[1]] || `error ${b[1]}`;
+      const w = xfer.waiters.shift(); if (w){ clearTimeout(w.timer); w.reject(new Error(why)); }
+      return;
+    }
+    const i = xfer.waiters.findIndex(w => w.match(b));
+    if (i >= 0){ const [w] = xfer.waiters.splice(i, 1); clearTimeout(w.timer); w.resolve(b); }
+  }
+  function onData(ev){
+    xfer.last = Date.now();
+    if (xfer.onData) xfer.onData(new Uint8Array(ev.target.value.buffer.slice(ev.target.value.byteOffset, ev.target.value.byteOffset + ev.target.value.byteLength)));
+  }
+  function waitStatus(match, ms){
+    let w;
+    const promise = new Promise((resolve, reject) => {
+      w = { match, resolve, reject, timer: ms ? setTimeout(() => { cancel(); reject(new Error('device did not answer')); }, ms) : null };
+      xfer.waiters.push(w);
+    });
+    const cancel = () => { const i = xfer.waiters.indexOf(w); if (i >= 0) xfer.waiters.splice(i, 1); clearTimeout(w.timer); };
+    return { promise, cancel };
+  }
+  function failWaiters(why){ for (const w of xfer.waiters.splice(0)){ clearTimeout(w.timer); w.reject(new Error(why)); } }
+  const sendCmd = bytes => gatt(() => found[UUID.ctrl].writeValueWithResponse(new Uint8Array(bytes)));
+
+  async function listFiles(){
+    const entries = [];
+    xfer.collect = b => {
+      const name = String.fromCharCode(...b.subarray(2, 16)).replace(/\0+$/, '');
+      entries.push({ index: b[1], name, size: b.length >= 20 ? u32(b, 16) : null });
+    };
+    const done = waitStatus(b => b[0] === 0x12, 10000);
+    try { await sendCmd([0x01]); await done.promise; }
+    finally { xfer.collect = null; done.cancel(); }
+    xfer.files = entries;
+    return entries;
+  }
+  async function rotateCurrent(){
+    const done = waitStatus(b => b[0] === 0x15, 20000);       // next CCS811 reading may take up to ~12 s
+    try { await sendCmd([0x03]); return (await done.promise)[1] === 1; } finally { done.cancel(); }
+  }
+  async function getFile(entry, progress){
+    let st = xfer.cache.get(entry.name);
+    if (!st || (entry.size != null && st.size !== entry.size)) st = { buf: null, next: 0, size: entry.size || 0, crc: 0, done: false };
+    xfer.cache.set(entry.name, st);
+    for (let attempt = 0; attempt < 5 && !st.done; attempt++){
+      if (!device?.gatt.connected) throw new Error('disconnected; Reconnect to resume');
+      xfer.onData = b => {
+        const off = u32(b, 0), payload = b.subarray(4);
+        if (!st.buf || off !== st.next || off + payload.length > st.size) return;  // duplicate or gap: resume later
+        st.buf.set(payload, off); st.next += payload.length; progress?.(st.next, st.size);
+      };
+      // Set up the buffer synchronously when FILE_BEGIN arrives: data packets can follow in the same tick.
+      const begin = waitStatus(b => {
+        if (b[0] !== 0x13 || b[1] !== entry.index) return false;
+        const size = u32(b, 2), crc = u32(b, 10);
+        if (!st.buf || st.size !== size || st.crc !== crc){ st.buf = new Uint8Array(size); st.size = size; st.crc = crc; st.next = 0; }
+        return true;
+      }, 10000);
+      const done = waitStatus(b => b[0] === 0x14 && b[1] === entry.index, 0);
+      try {
+        await sendCmd([0x02, entry.index, ...u32le(st.next)]);
+        await begin.promise;
+        xfer.last = Date.now();
+        await Promise.race([done.promise, new Promise((_, reject) => {
+          const t = setInterval(() => { if (Date.now() - xfer.last > 5000){ clearInterval(t); reject(new Error('stalled')); } }, 500);
+          done.promise.finally(() => clearInterval(t)).catch(() => {});
+        })]);
+      } catch (e){
+        if (!device?.gatt.connected) throw new Error('disconnected; Reconnect to resume');
+        log(`${entry.name}: ${e.message}, resuming at ${st.next} B`, 'warn');
+      } finally { begin.cancel(); done.cancel(); xfer.onData = null; }
+      if (st.buf && st.next === st.size){
+        if (crc32(st.buf) === st.crc) st.done = true;
+        else { log(`${entry.name}: checksum mismatch, downloading again`, 'warn'); st.next = 0; st.buf = null; }
+      }
+    }
+    if (!st.done) throw new Error('download incomplete after 5 attempts');
+    return st.buf;
+  }
+
+  // --- decode CCA1 segments (v2 and v3) and align time ---
+  function decodeSegment(buf, name){
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    if (buf.length < 28 || dv.getUint32(0, true) !== 0x31414343) return null;
+    const version = dv.getUint16(4, true), headerSize = dv.getUint16(6, true), recordSize = dv.getUint16(8, true);
+    const bootId = version >= 3 ? dv.getUint16(10, true) : null;
+    const rows = [];
+    for (let o = headerSize; o + recordSize <= buf.length; o += recordSize){
+      let mono = null, utc, base;
+      if (version >= 3){ mono = Number(dv.getBigUint64(o, true)); utc = Number(dv.getBigUint64(o + 8, true)); base = o + 16; }
+      else { utc = Number(dv.getBigUint64(o, true)); base = o + 8; }
+      const flags = dv.getUint8(base + 22);
+      rows.push({ segment: name, version, bootId, mono, utc, sequence: dv.getUint32(base, true),
+        tvoc: dv.getUint16(base + 4, true), eco2: dv.getUint16(base + 6, true), fastTvoc: dv.getUint16(base + 8, true),
+        baseline: dv.getUint16(base + 10, true), increase: dv.getInt16(base + 12, true), change: dv.getInt16(base + 14, true),
+        rate: dv.getInt16(base + 16, true) / 10, fastRate: dv.getInt16(base + 18, true) / 10,
+        score: dv.getUint16(base + 20, true) / 100, flags, mode: dv.getUint8(base + 23) });
+    }
+    return { version, bootId, rows };
+  }
+  function offsetAt(m, A){
+    if (A.length === 1) return A[0].offset;
+    const slope = (a, b) => (b.offset - a.offset) / ((b.mono - a.mono) || 1);
+    if (m <= A[0].mono) return A[0].offset + slope(A[0], A[1]) * (m - A[0].mono);
+    for (let i = 0; i < A.length - 1; i++)
+      if (m <= A[i + 1].mono) return A[i].offset + slope(A[i], A[i + 1]) * (m - A[i].mono);
+    const a = A[A.length - 2], b = A[A.length - 1];
+    return b.offset + slope(a, b) * (m - b.mono);
+  }
+  function alignRows(rows){
+    const boots = new Map();
+    for (const r of rows){
+      if (r.version < 3){ r.aligned = r.utc > 0 ? r.utc : null; r.source = r.utc > 0 ? 'synced' : 'relative'; continue; }
+      if (!boots.has(r.bootId)) boots.set(r.bootId, []);
+      boots.get(r.bootId).push(r);
+    }
+    for (const [bootId, list] of boots){
+      list.sort((a, b) => a.mono - b.mono);
+      const anchors = []; let prev = null;
+      for (const r of list){
+        if (r.utc > 0){
+          const off = r.utc - r.mono;
+          if (prev === null || Math.abs(off - prev) > 50 || (r.flags & 32)) anchors.push({ mono: r.mono, offset: off });
+          prev = off;
+        }
+      }
+      if (bootId === deviceBootId) anchors.push(...liveAnchors.filter(a => a.bootId === bootId));
+      anchors.sort((a, b) => a.mono - b.mono);
+      for (const r of list){
+        if (!anchors.length){ r.aligned = null; r.source = 'relative'; continue; }
+        r.aligned = Math.round(r.mono + offsetAt(r.mono, anchors));
+        r.source = r.utc > 0 && Math.abs(r.utc - r.aligned) <= 1000 ? 'synced' : 'aligned';
+      }
+    }
+    return rows;
+  }
+  function rowsToCsv(rows){
+    const seen = new Set(), out = [];
+    for (const r of rows){
+      const key = r.version >= 3 ? `${r.bootId}:${r.sequence}` : `${r.segment}:${r.sequence}`;
+      if (!seen.has(key)){ seen.add(key); out.push(r); }
+    }
+    out.sort((a, b) => (a.aligned == null) - (b.aligned == null) || (a.aligned ?? 0) - (b.aligned ?? 0) ||
+      (a.bootId ?? 0) - (b.bootId ?? 0) || (a.mono ?? 0) - (b.mono ?? 0) || a.sequence - b.sequence);
+    const head = ['aligned_utc_iso','aligned_utc_ms','time_source','boot_id','sequence','mono_ms','device_utc_ms','t_since_boot_s',
+      'tvoc_ppb','eco2_ppm','fast_tvoc_ppb','baseline_ppb','above_baseline_ppb','sample_change_ppb','rate_ppb_s','fast_rate_ppb_s',
+      'anomaly_score','baseline_ready','anomaly','alarm','rapid_verification','high_high','clock_synced','mode_s','segment'];
+    const bit = (r, n) => (r.flags >> n) & 1;
+    const lines = out.map(r => [
+      r.aligned != null ? new Date(r.aligned).toISOString() : '', r.aligned ?? '', r.source, r.bootId ?? '', r.sequence,
+      r.mono ?? '', r.utc || '', r.mono != null ? (r.mono / 1000).toFixed(3) : '',
+      r.tvoc, r.eco2, r.fastTvoc, r.baseline, r.increase, r.change, r.rate, r.fastRate, r.score,
+      bit(r,0), bit(r,1), bit(r,2), bit(r,3), bit(r,4), r.version >= 3 ? bit(r,5) : '', r.mode, r.segment].join(','));
+    return [head.join(','), ...lines].join('\r\n');
+  }
+  function saveCsv(rows, name){ saveBlob(new Blob([rowsToCsv(alignRows(rows))], {type:'text/csv'}), name); }
+
+  // --- panel ---
+  let logsPanel = null;
+  function renderClockLine(){
+    const line = logsPanel?.querySelector('.clockline');
+    if (!line) return;
+    const parts = [];
+    if (deviceBootId != null) parts.push(`Boot ${deviceBootId}`);
+    parts.push(lastSync ? `Clock set at ${lastSync.toLocaleTimeString([], {hour12:false})}` :
+      found[UUID.cts] ? 'Clock not set yet' : 'This device has no settable clock');
+    line.textContent = parts.join(' · ');
+  }
+  function renderFiles(){
+    const list = logsPanel.querySelector('.files');
+    list.textContent = '';
+    if (!xfer.files.length){ list.append(el('p', {class:'hint'}, 'No closed log files yet. The file being written appears after Download all closes it, or when it fills up.')); return; }
+    for (const f of xfer.files){
+      const st = xfer.cache.get(f.name);
+      const status = el('span', {class:'meta'}, st?.done ? 'Downloaded' : st?.next ? `Partial ${fmtBytes(st.next)} of ${fmtBytes(st.size)}` : fmtBytes(f.size));
+      const actions = el('div', {class:'row'});
+      const dl = el('button', {class:'small'}, st?.next && !st.done ? 'Resume' : 'Download');
+      dl.addEventListener('click', async () => {
+        if (xfer.busy) return; xfer.busy = true; dl.disabled = true;
+        try {
+          const buf = await getFile(f, (n, s) => status.textContent = `${Math.floor(100 * n / s)}% of ${fmtBytes(s)}`);
+          log(`Downloaded ${f.name} (${fmtBytes(buf.length)}, checksum OK).`, 'ok');
+        } catch (e){ log(`${f.name}: ${e.message}`, 'err'); }
+        finally { xfer.busy = false; renderFiles(); }
+      });
+      if (!st?.done) actions.append(dl);
+      if (st?.done){
+        actions.append(
+          el('button', {class:'small', onclick: () => saveBlob(new Blob([st.buf], {type:'application/octet-stream'}), f.name)}, 'Save .bin'),
+          el('button', {class:'small primary', onclick: () => {
+            const seg = decodeSegment(st.buf, f.name);
+            if (!seg){ log(`${f.name}: not a CCA1 log file; saved as .bin only.`, 'warn'); return; }
+            saveCsv(seg.rows, f.name.replace(/\.bin$/, '.csv'));
+          }}, 'Save .csv'));
+      }
+      list.append(el('div', {class:'kv filerow'}, el('span', {}, f.name), el('span', {class:'row'}, status, actions)));
+    }
+  }
+  function buildLogsPanel(){
+    const listBtn = el('button', {class:'small'}, 'List files');
+    const allBtn = el('button', {class:'small primary'}, 'Download all as CSV');
+    const progress = el('p', {class:'hint progress'});
+    logsPanel = el('section', {class:'block b-yellow logs-panel'},
+      el('div', {class:'blockhead'}, el('h2', {}, 'Logs on device'), el('div', {class:'row'}, listBtn, allBtn)),
+      el('p', {class:'hint clockline'}),
+      el('p', {class:'hint'}, 'Download all closes the file being written first, so the latest readings are included. Times are aligned to the phone clock using every clock sync.'),
+      progress, el('div', {class:'files'}));
+    listBtn.addEventListener('click', async () => {
+      if (xfer.busy) return; xfer.busy = true; listBtn.disabled = true;
+      try { await listFiles(); log(`Device has ${xfer.files.length} closed log file(s).`, 'ok'); }
+      catch (e){ log('List failed: ' + e.message, 'err'); }
+      finally { xfer.busy = false; listBtn.disabled = false; renderFiles(); }
+    });
+    allBtn.addEventListener('click', async () => {
+      if (xfer.busy) return; xfer.busy = true; allBtn.disabled = true;
+      try {
+        progress.textContent = 'Closing the current file…';
+        try { await rotateCurrent(); } catch (e){ log('Could not close the current file: ' + e.message, 'warn'); }
+        progress.textContent = 'Listing files…';
+        const files = await listFiles(); renderFiles();
+        const rows = [];
+        for (let i = 0; i < files.length; i++){
+          const f = files[i];
+          const buf = await getFile(f, (n, s) => progress.textContent = `File ${i + 1} of ${files.length}: ${Math.floor(100 * n / s)}%`);
+          const seg = decodeSegment(buf, f.name);
+          if (seg) rows.push(...seg.rows); else log(`${f.name}: not a CCA1 log file, skipped.`, 'warn');
+        }
+        saveCsv(rows, `${(device?.name || 'device').replace(/[^\w-]+/g, '_')}-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.csv`);
+        progress.textContent = `Saved ${rows.length} readings from ${files.length} file(s).`;
+        log(progress.textContent, 'ok');
+      } catch (e){ progress.textContent = ''; log('Download all failed: ' + e.message, 'err'); }
+      finally { xfer.busy = false; allBtn.disabled = false; renderFiles(); }
+    });
+    renderClockLine();
+    return logsPanel;
+  }
+  async function setupLogs(){
+    if (!(found[UUID.ctrl] && found[UUID.status] && found[UUID.data])){ logsPanel = null; return; }
+    for (const [uuid, handler] of [[UUID.status, onStatus], [UUID.data, onData]]){
+      const c = found[uuid];
+      c.removeEventListener('characteristicvaluechanged', handler);
+      c.addEventListener('characteristicvaluechanged', handler);
+      try { await gatt(() => c.startNotifications()); } catch (e){ log('Log channel unavailable: ' + errMsg(e), 'err'); }
+    }
+    const header = $('#panel-readings > .block');
+    header.after(buildLogsPanel());
+  }
+
   // ---------- init ----------
   function init(){
     $('#services').value = store.get('ble.services', '');
@@ -1110,6 +1482,10 @@
     $('#win').addEventListener('change', e => { store.set('ble.win', e.target.value); charts.forEach(f => f()); });
     $('#autoNotify').addEventListener('change', e => store.set('ble.autoNotify', e.target.checked ? '1' : '0'));
     $('#endian').addEventListener('change', e => { store.set('ble.endian', e.target.value); rerenderers.forEach(f => f()); });
+    $('#clockSync').checked = store.get('ble.clockSync', '1') === '1';
+    $('#clockEvery').value = store.get('ble.clockEvery', '10');
+    $('#clockSync').addEventListener('change', e => { store.set('ble.clockSync', e.target.checked ? '1' : '0'); if (e.target.checked) syncClock('turned on'); });
+    $('#clockEvery').addEventListener('change', e => { store.set('ble.clockEvery', e.target.value); scheduleClock(); });
 
     $('#scanBtn').addEventListener('click', scan);
     $('#reconnectBtn').addEventListener('click', connectGatt);
