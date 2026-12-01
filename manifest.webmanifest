@@ -1,7 +1,7 @@
 {
-  "name": "ESP32 BLE Explorer",
-  "short_name": "BLE Explorer",
-  "description": "Scan, read, chart and control ESP32 Bluetooth sensors.",
+  "name": "Fleury-Sainte-Sibylle",
+  "short_name": "Fleury",
+  "description": "Scan, read, chart and control Bluetooth sensors.",
   "id": "./",
   "start_url": "./",
   "scope": "./",

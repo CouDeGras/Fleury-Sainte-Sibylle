@@ -255,6 +255,7 @@
       <textarea id="services" spellcheck="false"></textarea>
       <p class="hint">Known Bluetooth services, the mock sensor, and the CCS811 logger are included. Add any other service UUID here, then use Scan &amp; connect again.</p>
       <label class="check"><input type="checkbox" id="autoNotify" checked> Turn on live updates automatically when connected</label>
+      <label class="check"><input type="checkbox" id="autoReconnect" checked> Reconnect automatically if the connection drops</label>
       <div class="row actions">
         <button id="scanBtn" class="primary">Scan &amp; connect</button>
         <button id="reconnectBtn" disabled>Reconnect</button>
@@ -341,7 +342,7 @@
     0x1800:'Generic Access', 0x180A:'Device Information', 0x180F:'Battery Service',
     0x180D:'Heart Rate', 0x181A:'Environmental Sensing', 0x1809:'Health Thermometer',
     0x181C:'User Data', 0x1805:'Current Time',
-    0x00FF:'ESP-IDF gatt_server demo A', 0x00EE:'ESP-IDF gatt_server demo B',
+    0x00FF:'GATT server demo A', 0x00EE:'GATT server demo B',
     0xFFE0:'Serial (HM-10 style)'
   };
   const CUSTOM_SERVICE_NAMES = {
@@ -349,9 +350,9 @@
     '00001523-1212-efde-1523-785feabcd123':'Nordic LED Button Service',
     '8d53dc1d-1db7-4cd3-868b-8a527460aa84':'SMP (MCUmgr / Zephyr)',
     '49535343-fe7d-4ae5-8fa9-9fafd205e455':'Microchip Transparent UART',
-    '4fafc201-1fb5-459e-8fcc-c331914b26cc':'ESP32 Arduino BLE_server example',
+    '4fafc201-1fb5-459e-8fcc-c331914b26cc':'Arduino BLE_server example',
     'a0000000-0000-4000-8000-000000000000':'BLE UI example',
-    '3cd23e80-5126-475e-a44c-0abe9882631e':'ESP32 Mock Sensor',
+    '3cd23e80-5126-475e-a44c-0abe9882631e':'Mock sensor',
     'c8110001-7a1e-4c50-9fd6-8f98eef40101':'CCS811 Logger'
   };
   const CHAR_NAMES = {
@@ -364,9 +365,9 @@
     0xFFE1:'Serial data (HM-10 style)'
   };
   const CUSTOM_CHAR_NAMES = {
-    '6e400002-b5a3-f393-e0a9-e50e24dcca9e':'NUS RX (phone → ESP32)',
-    '6e400003-b5a3-f393-e0a9-e50e24dcca9e':'NUS TX (ESP32 → phone)',
-    'beb5483e-36e1-4688-b7f5-ea07361b26a8':'ESP32 example characteristic'
+    '6e400002-b5a3-f393-e0a9-e50e24dcca9e':'NUS RX (phone → sensor)',
+    '6e400003-b5a3-f393-e0a9-e50e24dcca9e':'NUS TX (sensor → phone)',
+    'beb5483e-36e1-4688-b7f5-ea07361b26a8':'Arduino example characteristic'
   };
   const BUILT_IN_SERVICES = (() => {
     const aliases = new Set(
@@ -809,13 +810,35 @@
   let autoNotifyList = [];          // enable() functions collected during discovery
   let rerenderers = [];             // redraw values when byte order changes
 
-  // GATT ops on ESP32 don't like running in parallel: serialize everything.
+  // GATT ops on small MCUs don't like running in parallel: serialize everything.
   let queue = Promise.resolve();
   const gatt = fn => (queue = queue.then(fn, fn));
 
+  // ---------- auto-reconnect: retry with back-off after an unexpected drop ----------
+  const RECONNECT_DELAYS_S = [1, 2, 5, 10, 15, 30];          // then every 30 s while the page is open
+  let reconnectTimer = null, reconnectAttempt = 0, userDisconnected = false;
+  function cancelReconnect(){
+    clearTimeout(reconnectTimer); reconnectTimer = null; reconnectAttempt = 0;
+    setConnectedUI(!!(device && device.gatt.connected));
+  }
+  function scheduleReconnect(){
+    if (!$('#autoReconnect').checked || userDisconnected || !device || reconnectTimer) return;
+    const delay = RECONNECT_DELAYS_S[Math.min(reconnectAttempt, RECONNECT_DELAYS_S.length - 1)];
+    reconnectAttempt++;
+    setStatus(`Reconnecting in ${delay} s (try ${reconnectAttempt})`, 'busy');
+    reconnectTimer = setTimeout(async () => {
+      reconnectTimer = null;
+      if (!device || device.gatt.connected || userDisconnected) return;
+      await connectGatt({ auto: true });
+      if (device && !device.gatt.connected && !userDisconnected) scheduleReconnect();
+    }, delay * 1000);
+    setConnectedUI(false);
+  }
+
   function setConnectedUI(connected){
     $('#reconnectBtn').disabled = !device || connected;
-    $('#disconnectBtn').disabled = !connected;
+    $('#disconnectBtn').disabled = !connected && !reconnectTimer;
+    $('#disconnectBtn').textContent = !connected && reconnectTimer ? 'Stop reconnecting' : 'Disconnect';
     $('#refreshBtn').disabled = !connected;
     document.querySelectorAll('#tree button, #tree input, #tree select').forEach(x => x.disabled = !connected);
   }
@@ -844,6 +867,8 @@
       else log('requestDevice failed: ' + errMsg(e), 'err');
       return;
     }
+    userDisconnected = false;
+    cancelReconnect();
     if (device && device !== picked) {
       device.removeEventListener('gattserverdisconnected', onDisconnected);
       if (device.gatt.connected) device.gatt.disconnect();
@@ -854,24 +879,33 @@
     await connectGatt();
   }
 
-  async function connectGatt(){
+  async function connectGatt({ auto = false } = {}){
     if (!device || busy) return;
     busy = true;
-    setStatus(`Connecting to ${device.name || 'device'}…`, 'busy');
+    if (!auto){ userDisconnected = false; clearTimeout(reconnectTimer); reconnectTimer = null; }
+    setStatus(`${auto ? 'Reconnecting' : 'Connecting'} to ${device.name || 'device'}…`, 'busy');
     try {
       let lastErr;
       for (let attempt = 1; attempt <= 3; attempt++){
         try { server = await device.gatt.connect(); lastErr = null; break; }
-        catch (e) { lastErr = e; log(`Connect attempt ${attempt} failed: ${errMsg(e)}`, 'warn'); await new Promise(r => setTimeout(r, 600)); }
+        catch (e) {
+          lastErr = e;
+          if (!auto) log(`Connect attempt ${attempt} failed: ${errMsg(e)}`, 'warn');
+          if (userDisconnected) break;
+          await new Promise(r => setTimeout(r, 600));
+        }
       }
       if (lastErr) throw lastErr;
+      if (userDisconnected){ device.gatt.disconnect(); return; }
+      reconnectAttempt = 0;
       setStatus(`Connected: ${device.name || device.id}`, 'on');
-      log('GATT connected.', 'ok');
+      log(auto ? 'Reconnected.' : 'GATT connected.', 'ok');
       await discover();
-      showTab('readings');
+      if (!auto) showTab('readings');                       // a reconnect keeps you on the tab you're using
     } catch (e) {
       setStatus('Connection failed', 'off');
-      log('Connection failed: ' + errMsg(e), 'err');
+      if (auto) log(`Reconnect try ${reconnectAttempt} failed: ${errMsg(e)}`, 'warn');   // no red alert dot for retries
+      else log('Connection failed: ' + errMsg(e), 'err');
     } finally {
       busy = false;
       setConnectedUI(!!(device && device.gatt.connected));
@@ -887,10 +921,14 @@
     document.querySelectorAll('#tree .notifyBtn').forEach(b => { b.classList.remove('active'); b.textContent = 'Notify'; });
     document.querySelectorAll('#tree .led').forEach(l => l.classList.remove('armed'));
     setConnectedUI(false);
+    scheduleReconnect();
   }
 
   function disconnect(){
+    userDisconnected = true;                                 // a deliberate disconnect is never retried
+    cancelReconnect();
     if (device && device.gatt.connected) device.gatt.disconnect();
+    else setStatus(`Disconnected from ${device?.name || 'device'}`, 'off');
   }
 
   async function discover(){
@@ -1481,6 +1519,11 @@
     $('#win').value = store.get('ble.win', '180');
     $('#win').addEventListener('change', e => { store.set('ble.win', e.target.value); charts.forEach(f => f()); });
     $('#autoNotify').addEventListener('change', e => store.set('ble.autoNotify', e.target.checked ? '1' : '0'));
+    $('#autoReconnect').checked = store.get('ble.autoReconnect', '1') === '1';
+    $('#autoReconnect').addEventListener('change', e => {
+      store.set('ble.autoReconnect', e.target.checked ? '1' : '0');
+      if (!e.target.checked) cancelReconnect(); else if (device && !device.gatt.connected && !userDisconnected) scheduleReconnect();
+    });
     $('#endian').addEventListener('change', e => { store.set('ble.endian', e.target.value); rerenderers.forEach(f => f()); });
     $('#clockSync').checked = store.get('ble.clockSync', '1') === '1';
     $('#clockEvery').value = store.get('ble.clockEvery', '10');
@@ -1488,7 +1531,7 @@
     $('#clockEvery').addEventListener('change', e => { store.set('ble.clockEvery', e.target.value); scheduleClock(); });
 
     $('#scanBtn').addEventListener('click', scan);
-    $('#reconnectBtn').addEventListener('click', connectGatt);
+    $('#reconnectBtn').addEventListener('click', () => { cancelReconnect(); connectGatt(); });
     $('#disconnectBtn').addEventListener('click', disconnect);
     $('#refreshBtn').addEventListener('click', async () => { if (server && device.gatt.connected) { await discover(); setConnectedUI(true); } });
     $('#resetBtn').addEventListener('click', () => { $('#services').value = ''; store.set('ble.services', ''); });

@@ -1,12 +1,12 @@
-// Service worker for ESP32 BLE Explorer.
+// Service worker for Fleury-Sainte-Sibylle.
 // - The page itself: network first, so a push to GitHub Pages shows up on the next open;
 //   falls back to the cached copy when offline.
 // - Icons and manifest: cached at install.
 // - Google Fonts: cached the first time they load, then served from cache (works offline).
 // Bump VERSION when you change this file or the list of app files.
-const VERSION = 'v2';
-const APP_CACHE = `ble-explorer-app-${VERSION}`;
-const FONT_CACHE = 'ble-explorer-fonts';
+const VERSION = 'v3';
+const APP_CACHE = `sibylle-app-${VERSION}`;
+const FONT_CACHE = 'sibylle-fonts';
 const APP_FILES = [
   './',
   './index.html',
@@ -21,10 +21,11 @@ self.addEventListener('install', event => {
   event.waitUntil(caches.open(APP_CACHE).then(c => c.addAll(APP_FILES)).then(() => self.skipWaiting()));
 });
 
+// Delete every other cache, including ones from older app names and versions.
 self.addEventListener('activate', event => {
   event.waitUntil(
     caches.keys()
-      .then(keys => Promise.all(keys.filter(k => k.startsWith('ble-explorer-app-') && k !== APP_CACHE).map(k => caches.delete(k))))
+      .then(keys => Promise.all(keys.filter(k => k !== APP_CACHE && k !== FONT_CACHE).map(k => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
