@@ -873,6 +873,7 @@
       device.removeEventListener('gattserverdisconnected', onDisconnected);
       if (device.gatt.connected) device.gatt.disconnect();
     }
+    if (device?.id !== picked.id) xfer.cache.clear();
     device = picked;
     device.addEventListener('gattserverdisconnected', onDisconnected);
     log(`Selected "${device.name || '(no name)'}" id=${device.id}`);
@@ -915,7 +916,8 @@
   function onDisconnected(){
     notifying.clear();
     clearInterval(clockTimer); clockTimer = null;
-    failWaiters('disconnected');
+    xfer.ready = false;
+    xfer.response?.fail(new Error('disconnected'));
     setStatus(`Disconnected from ${device?.name || 'device'}`, 'off');
     log('Device disconnected.', 'warn');
     document.querySelectorAll('#tree .notifyBtn').forEach(b => { b.classList.remove('active'); b.textContent = 'Notify'; });
@@ -935,6 +937,7 @@
     const tree = $('#tree');
     tree.textContent = '';
     found = {}; deviceBootId = null; lastSync = null;
+    xfer.ready = false;
     document.querySelector('.logs-panel')?.remove();
     notifying.clear();
     autoNotifyList = [];
@@ -1066,7 +1069,7 @@
       if ($('#logNotify').checked) log(`${charName(c.uuid)}: ${toHex(bytesOf(dv))}`);
     };
 
-    const notifyBtn = canNotify ? el('button', {class:'small notifyBtn'}, 'Notify') : null;
+    const notifyBtn = canNotify && !PROTOCOL_CHARS.has(c.uuid) ? el('button', {class:'small notifyBtn'}, 'Notify') : null;
     const enableNotify = async () => {
       if (notifying.has(c)) return;
       try {
@@ -1257,86 +1260,124 @@
   }
 
   // --- log transfer protocol (c8110002/3/4) ---
-  const xfer = { waiters: [], collect: null, onData: null, last: 0, files: [], cache: new Map(), busy: false };
+  const xfer = { response: null, ready: false, files: [], cache: new Map(), busy: false };
   function onStatus(ev){
-    const b = new Uint8Array(ev.target.value.buffer.slice(ev.target.value.byteOffset, ev.target.value.byteOffset + ev.target.value.byteLength));
-    xfer.last = Date.now();
-    if (b[0] === 0x11 && xfer.collect) xfer.collect(b);
-    if (b[0] === 0x7F){
-      const why = {1:'storage unavailable', 2:'bad command', 3:'file index changed, list again', 4:'file is gone', 5:'read failed'}[b[1]] || `error ${b[1]}`;
-      const w = xfer.waiters.shift(); if (w){ clearTimeout(w.timer); w.reject(new Error(why)); }
-      return;
-    }
-    const i = xfer.waiters.findIndex(w => w.match(b));
-    if (i >= 0){ const [w] = xfer.waiters.splice(i, 1); clearTimeout(w.timer); w.resolve(b); }
+    if (ev.target === found[UUID.status]) xfer.response?.receive(bytesOf(ev.target.value), false);
   }
   function onData(ev){
-    xfer.last = Date.now();
-    if (xfer.onData) xfer.onData(new Uint8Array(ev.target.value.buffer.slice(ev.target.value.byteOffset, ev.target.value.byteOffset + ev.target.value.byteLength)));
+    if (ev.target === found[UUID.data]) xfer.response?.receive(bytesOf(ev.target.value), true);
   }
-  function waitStatus(match, ms){
-    let w;
-    const promise = new Promise((resolve, reject) => {
-      w = { match, resolve, reject, timer: ms ? setTimeout(() => { cancel(); reject(new Error('device did not answer')); }, ms) : null };
-      xfer.waiters.push(w);
-    });
-    const cancel = () => { const i = xfer.waiters.indexOf(w); if (i >= 0) xfer.waiters.splice(i, 1); clearTimeout(w.timer); };
-    return { promise, cancel };
+  async function logCommand(bytes, timeoutMs, receive){
+    const ctrl = found[UUID.ctrl];
+    if (!xfer.ready || !device?.gatt.connected) throw new Error('connect to the log channels first');
+    let timer, resolveReply, rejectReply, sent = false, settled = false;
+    const reply = new Promise((resolve, reject) => { resolveReply = resolve; rejectReply = reject; });
+    const settle = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      callback(value);
+    };
+    const finish = value => settle(resolveReply, value);
+    const fail = error => settle(rejectReply, error);
+    const waitForPacket = (message, ms = timeoutMs) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => fail(new Error(message)), ms);
+    };
+    const response = {
+      fail,
+      receive(b, data){
+        if (!sent || settled) return;
+        try {
+          if (!data && b.length === 4 && b[0] === 0x7F &&
+              (b[2] === 0 || (b[2] === bytes[0] && (b[2] !== 0x02 || b[3] === bytes[1])))){
+            const reason = {1:'storage unavailable', 2:'bad command', 3:'file index changed, list again', 4:'file is gone', 5:'read failed'}[b[1]];
+            throw new Error(reason || `device error ${b[1]}`);
+          }
+          receive(b, data, finish, waitForPacket);
+        } catch (e){ fail(e); }
+      }
+    };
+    xfer.response = response;
+    waitForPacket('no response on the log status channel');
+    try {
+      const write = gatt(() => {
+        if (settled || xfer.response !== response || ctrl !== found[UUID.ctrl]) throw new Error('log request expired');
+        sent = true;
+        return ctrl.writeValueWithResponse(new Uint8Array(bytes));
+      });
+      const [, result] = await Promise.all([write, reply]);
+      return result;
+    } finally {
+      clearTimeout(timer);
+      if (xfer.response === response) xfer.response = null;
+    }
   }
-  function failWaiters(why){ for (const w of xfer.waiters.splice(0)){ clearTimeout(w.timer); w.reject(new Error(why)); } }
-  const sendCmd = bytes => gatt(() => found[UUID.ctrl].writeValueWithResponse(new Uint8Array(bytes)));
 
   async function listFiles(){
     const entries = [];
-    xfer.collect = b => {
-      const name = String.fromCharCode(...b.subarray(2, 16)).replace(/\0+$/, '');
-      entries.push({ index: b[1], name, size: b.length >= 20 ? u32(b, 16) : null });
-    };
-    const done = waitStatus(b => b[0] === 0x12, 10000);
-    try { await sendCmd([0x01]); await done.promise; }
-    finally { xfer.collect = null; done.cancel(); }
+    xfer.files = [];
+    await logCommand([0x01], 10000, (b, data, finish, waitForPacket) => {
+      if (data) return;
+      if (b[0] === 0x11){
+        if (b.length !== 20 || b[1] !== entries.length) throw new Error('missing or invalid file-list entry');
+        const name = String.fromCharCode(...b.subarray(2, 16)).replace(/\0+$/, '');
+        entries.push({ index: b[1], name, size: u32(b, 16) });
+        waitForPacket(`file list stalled after ${entries.length} entries`);
+      } else if (b[0] === 0x12){
+        if (b.length !== 3 || b[1] !== 2 || b[2] !== entries.length) throw new Error('invalid or incomplete file list');
+        finish();
+      }
+    });
     xfer.files = entries;
     return entries;
   }
-  async function rotateCurrent(){
-    const done = waitStatus(b => b[0] === 0x15, 20000);       // next CCS811 reading may take up to ~12 s
-    try { await sendCmd([0x03]); return (await done.promise)[1] === 1; } finally { done.cancel(); }
+  function rotateCurrent(){
+    return logCommand([0x03], 20000, (b, data, finish) => {
+      if (!data && b[0] === 0x15 && b.length === 2) finish(b[1] === 1);
+    });
   }
   async function getFile(entry, progress){
     let st = xfer.cache.get(entry.name);
-    if (!st || (entry.size != null && st.size !== entry.size)) st = { buf: null, next: 0, size: entry.size || 0, crc: 0, done: false };
+    if (!st || st.size !== entry.size) st = { buf: null, next: 0, size: entry.size, crc: 0, done: false };
     xfer.cache.set(entry.name, st);
     for (let attempt = 0; attempt < 5 && !st.done; attempt++){
       if (!device?.gatt.connected) throw new Error('disconnected; Reconnect to resume');
-      xfer.onData = b => {
-        const off = u32(b, 0), payload = b.subarray(4);
-        if (!st.buf || off !== st.next || off + payload.length > st.size) return;  // duplicate or gap: resume later
-        st.buf.set(payload, off); st.next += payload.length; progress?.(st.next, st.size);
-      };
-      // Set up the buffer synchronously when FILE_BEGIN arrives: data packets can follow in the same tick.
-      const begin = waitStatus(b => {
-        if (b[0] !== 0x13 || b[1] !== entry.index) return false;
-        const size = u32(b, 2), crc = u32(b, 10);
-        if (!st.buf || st.size !== size || st.crc !== crc){ st.buf = new Uint8Array(size); st.size = size; st.crc = crc; st.next = 0; }
-        return true;
-      }, 10000);
-      const done = waitStatus(b => b[0] === 0x14 && b[1] === entry.index, 0);
+      let started = false;
+      const offset = st.next;
+      let streamOffset = offset;
       try {
-        await sendCmd([0x02, entry.index, ...u32le(st.next)]);
-        await begin.promise;
-        xfer.last = Date.now();
-        await Promise.race([done.promise, new Promise((_, reject) => {
-          const t = setInterval(() => { if (Date.now() - xfer.last > 5000){ clearInterval(t); reject(new Error('stalled')); } }, 500);
-          done.promise.finally(() => clearInterval(t)).catch(() => {});
-        })]);
+        await logCommand([0x02, entry.index, ...u32le(offset)], 10000, (b, data, finish, waitForPacket) => {
+          if (data){
+            if (!started || b.length <= 4) return;
+            const off = u32(b, 0), payload = b.subarray(4);
+            if (off < streamOffset || off + payload.length > st.size) return;
+            streamOffset = off + payload.length;
+            if (off === st.next){
+              st.buf.set(payload, off);
+              st.next = streamOffset;
+              progress?.(st.next, st.size);
+            }
+            waitForPacket(`download stalled at ${st.next} B`, 5000);
+          } else if (b[0] === 0x13 && b[1] === entry.index && b.length === 14 && !started){
+            const size = u32(b, 2), crc = u32(b, 10);
+            if (size !== entry.size || u32(b, 6) !== offset) throw new Error('file changed, list again');
+            if (!st.buf || st.crc !== crc){ st.buf = new Uint8Array(size); st.crc = crc; st.next = 0; }
+            started = true;
+            waitForPacket(`download stalled at ${st.next} B`, 5000);
+          } else if (b[0] === 0x14 && b[1] === entry.index && b.length === 10 && started){
+            if (u32(b, 2) !== st.size || u32(b, 6) !== st.crc || st.next !== st.size) throw new Error('download ended with missing or invalid data');
+            finish();
+          }
+        });
       } catch (e){
         if (!device?.gatt.connected) throw new Error('disconnected; Reconnect to resume');
+        if (attempt === 4) throw e;
         log(`${entry.name}: ${e.message}, resuming at ${st.next} B`, 'warn');
-      } finally { begin.cancel(); done.cancel(); xfer.onData = null; }
-      if (st.buf && st.next === st.size){
-        if (crc32(st.buf) === st.crc) st.done = true;
-        else { log(`${entry.name}: checksum mismatch, downloading again`, 'warn'); st.next = 0; st.buf = null; }
+        continue;
       }
+      if (crc32(st.buf) === st.crc) st.done = true;
+      else { log(`${entry.name}: checksum mismatch, downloading again`, 'warn'); st.next = 0; st.buf = null; }
     }
     if (!st.done) throw new Error('download incomplete after 5 attempts');
     return st.buf;
@@ -1500,12 +1541,19 @@
   }
   async function setupLogs(){
     if (!(found[UUID.ctrl] && found[UUID.status] && found[UUID.data])){ logsPanel = null; return; }
-    for (const [uuid, handler] of [[UUID.status, onStatus], [UUID.data, onData]]){
-      const c = found[uuid];
+    for (const [c, handler, channel] of [[found[UUID.status], onStatus, 'status'], [found[UUID.data], onData, 'data']]){
       c.removeEventListener('characteristicvaluechanged', handler);
       c.addEventListener('characteristicvaluechanged', handler);
-      try { await gatt(() => c.startNotifications()); } catch (e){ log('Log channel unavailable: ' + errMsg(e), 'err'); }
+      try { await gatt(() => c.startNotifications()); }
+      catch (e){
+        c.removeEventListener('characteristicvaluechanged', handler);
+        log(`Log ${channel} subscription failed: ${errMsg(e)}`, 'err');
+        logsPanel = null;
+        return;
+      }
     }
+    xfer.ready = true;
+    log('Subscribed to log status and data indications.', 'ok');
     const header = $('#panel-readings > .block');
     header.after(buildLogsPanel());
   }
@@ -1533,7 +1581,7 @@
     $('#scanBtn').addEventListener('click', scan);
     $('#reconnectBtn').addEventListener('click', () => { cancelReconnect(); connectGatt(); });
     $('#disconnectBtn').addEventListener('click', disconnect);
-    $('#refreshBtn').addEventListener('click', async () => { if (server && device.gatt.connected) { await discover(); setConnectedUI(true); } });
+    $('#refreshBtn').addEventListener('click', async () => { if (server && device.gatt.connected && !xfer.busy) { await discover(); setConnectedUI(!!device.gatt.connected); } });
     $('#resetBtn').addEventListener('click', () => { $('#services').value = ''; store.set('ble.services', ''); });
     $('#csvBtn').addEventListener('click', downloadCsv);
     $('#clearLog').addEventListener('click', () => { $('#log').textContent = ''; });
