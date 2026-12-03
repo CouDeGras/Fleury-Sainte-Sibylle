@@ -869,11 +869,18 @@
     }
     userDisconnected = false;
     cancelReconnect();
+    if (device?.id === picked.id && device.gatt.connected) return;
     if (device && device !== picked) {
       device.removeEventListener('gattserverdisconnected', onDisconnected);
       if (device.gatt.connected) device.gatt.disconnect();
     }
-    if (device?.id !== picked.id) xfer.cache.clear();
+    if (device?.id !== picked.id){
+      resetLogConnection();
+      xfer.cache.clear();
+      xfer.files = [];
+      xfer.downloadQueue.length = 0;
+      renderFiles();
+    }
     device = picked;
     device.addEventListener('gattserverdisconnected', onDisconnected);
     log(`Selected "${device.name || '(no name)'}" id=${device.id}`);
@@ -916,8 +923,8 @@
   function onDisconnected(){
     notifying.clear();
     clearInterval(clockTimer); clockTimer = null;
-    xfer.ready = false;
-    xfer.response?.fail(new Error('disconnected'));
+    resetLogConnection();
+    renderFiles();
     setStatus(`Disconnected from ${device?.name || 'device'}`, 'off');
     log('Device disconnected.', 'warn');
     document.querySelectorAll('#tree .notifyBtn').forEach(b => { b.classList.remove('active'); b.textContent = 'Notify'; });
@@ -937,8 +944,9 @@
     const tree = $('#tree');
     tree.textContent = '';
     found = {}; deviceBootId = null; lastSync = null;
-    xfer.ready = false;
+    resetLogConnection();
     document.querySelector('.logs-panel')?.remove();
+    logsPanel = null;
     notifying.clear();
     autoNotifyList = [];
     rerenderers = [];
@@ -1260,7 +1268,18 @@
   }
 
   // --- log transfer protocol (c8110002/3/4) ---
-  const xfer = { response: null, ready: false, files: [], cache: new Map(), busy: false };
+  const xfer = {
+    response: null, session: null, files: [], fileListReady: false, cache: new Map(), busy: false,
+    downloadQueue: [], activeDownload: null,
+  };
+  function resetLogConnection(){
+    xfer.session = null;
+    xfer.fileListReady = false;
+    xfer.response?.fail(new Error('disconnected'));
+  }
+  function logConnected(session = xfer.session){
+    return !!(session && xfer.session === session && session.device === device && device.gatt.connected);
+  }
   function onStatus(ev){
     if (ev.target === found[UUID.status]) xfer.response?.receive(bytesOf(ev.target.value), false);
   }
@@ -1268,8 +1287,9 @@
     if (ev.target === found[UUID.data]) xfer.response?.receive(bytesOf(ev.target.value), true);
   }
   async function logCommand(bytes, timeoutMs, receive){
+    const session = xfer.session;
     const ctrl = found[UUID.ctrl];
-    if (!xfer.ready || !device?.gatt.connected) throw new Error('connect to the log channels first');
+    if (!logConnected(session)) throw new Error('connect to the log channels first');
     let timer, resolveReply, rejectReply, sent = false, settled = false;
     const reply = new Promise((resolve, reject) => { resolveReply = resolve; rejectReply = reject; });
     const settle = (callback, value) => {
@@ -1302,7 +1322,7 @@
     waitForPacket('no response on the log status channel');
     try {
       const write = gatt(() => {
-        if (settled || xfer.response !== response || ctrl !== found[UUID.ctrl]) throw new Error('log request expired');
+        if (settled || xfer.response !== response || !logConnected(session) || ctrl !== found[UUID.ctrl]) throw new Error('log request expired');
         sent = true;
         return ctrl.writeValueWithResponse(new Uint8Array(bytes));
       });
@@ -1315,8 +1335,9 @@
   }
 
   async function listFiles(){
+    const session = xfer.session;
     const entries = [];
-    xfer.files = [];
+    xfer.fileListReady = false;
     await logCommand([0x01], 10000, (b, data, finish, waitForPacket) => {
       if (data) return;
       if (b[0] === 0x11){
@@ -1329,7 +1350,9 @@
         finish();
       }
     });
+    if (!logConnected(session)) throw new Error('disconnected');
     xfer.files = entries;
+    xfer.fileListReady = true;
     return entries;
   }
   function rotateCurrent(){
@@ -1338,11 +1361,12 @@
     });
   }
   async function getFile(entry, progress){
+    const session = xfer.session;
     let st = xfer.cache.get(entry.name);
     if (!st || st.size !== entry.size) st = { buf: null, next: 0, size: entry.size, crc: 0, done: false };
     xfer.cache.set(entry.name, st);
     for (let attempt = 0; attempt < 5 && !st.done; attempt++){
-      if (!device?.gatt.connected) throw new Error('disconnected; Reconnect to resume');
+      if (!logConnected(session)) throw new Error('disconnected; Reconnect to resume');
       let started = false;
       const offset = st.next;
       let streamOffset = offset;
@@ -1371,7 +1395,7 @@
           }
         });
       } catch (e){
-        if (!device?.gatt.connected) throw new Error('disconnected; Reconnect to resume');
+        if (!logConnected(session)) throw new Error('disconnected; Reconnect to resume');
         if (attempt === 4) throw e;
         log(`${entry.name}: ${e.message}, resuming at ${st.next} B`, 'warn');
         continue;
@@ -1381,6 +1405,56 @@
     }
     if (!st.done) throw new Error('download incomplete after 5 attempts');
     return st.buf;
+  }
+
+  function downloadProgress(received, size){
+    return size ? `${Math.floor(100 * received / size)}% of ${fmtBytes(size)}` : 'Downloading…';
+  }
+  function queueDownload(entry){
+    if (!logConnected() || !xfer.fileListReady || (xfer.busy && !xfer.activeDownload) ||
+        xfer.downloadQueue.some(job => job.name === entry.name)) return;
+    xfer.downloadQueue.push({ name: entry.name, size: entry.size });
+    if (xfer.busy) renderFiles();
+    else void drainDownloads();
+  }
+  async function drainDownloads(){
+    const session = xfer.session;
+    if (!logConnected(session) || xfer.busy || !xfer.downloadQueue.length) return;
+    xfer.busy = true;
+    renderFiles();
+    try {
+      if (!xfer.fileListReady) await listFiles();
+      while (logConnected(session) && xfer.downloadQueue.length){
+        const job = xfer.downloadQueue[0];
+        const entry = xfer.files.find(file => file.name === job.name && file.size === job.size);
+        if (!entry){
+          log(`${job.name}: queued file is gone or changed.`, 'warn');
+          xfer.downloadQueue.shift();
+          continue;
+        }
+        xfer.activeDownload = job;
+        renderFiles();
+        try {
+          const buf = await getFile(entry, (received, size) => {
+            const status = logsPanel?.querySelector('.file-download-progress');
+            if (status) status.textContent = downloadProgress(received, size);
+          });
+          if (!logConnected(session)) break;
+          log(`Downloaded ${entry.name} (${fmtBytes(buf.length)}, checksum OK).`, 'ok');
+        } catch (e){
+          if (!logConnected(session)) break;
+          log(`${entry.name}: ${e.message}`, 'err');
+        }
+        xfer.downloadQueue.shift();
+      }
+    } catch (e){
+      if (logConnected(session)) log('Could not refresh files for queued downloads: ' + e.message, 'err');
+    } finally {
+      xfer.activeDownload = null;
+      xfer.busy = false;
+      renderFiles();
+      if (xfer.session !== session) void drainDownloads();
+    }
   }
 
   // --- decode CCA1 segments (v2 and v3) and align time ---
@@ -1472,24 +1546,35 @@
     line.textContent = parts.join(' · ');
   }
   function renderFiles(){
+    if (!logsPanel) return;
+    const connected = logConnected();
+    const canQueue = connected && xfer.fileListReady && (!xfer.busy || xfer.activeDownload);
+    const pending = xfer.downloadQueue.length;
+    logsPanel.querySelector('.list-files').disabled = !connected || xfer.busy;
+    logsPanel.querySelector('.download-all').disabled = !connected || xfer.busy || pending > 0;
+    const queueStatus = logsPanel.querySelector('.download-queue');
+    queueStatus.hidden = !pending;
+    queueStatus.textContent = !pending ? '' : !connected ? 'Download queue paused. Reconnect to resume.' :
+      !xfer.fileListReady ? (xfer.busy ? 'Checking files for queued downloads…' : 'Download queue paused. List files to resume.') :
+      `${pending} file${pending === 1 ? '' : 's'} in the download queue.`;
     const list = logsPanel.querySelector('.files');
     list.textContent = '';
-    if (!xfer.files.length){ list.append(el('p', {class:'hint'}, 'No closed log files yet. The file being written appears after Download all closes it, or when it fills up.')); return; }
+    if (!xfer.files.length && xfer.fileListReady){ list.append(el('p', {class:'hint'}, 'No closed log files yet. The file being written appears after Download all closes it, or when it fills up.')); return; }
     for (const f of xfer.files){
-      const st = xfer.cache.get(f.name);
-      const status = el('span', {class:'meta'}, st?.done ? 'Downloaded' : st?.next ? `Partial ${fmtBytes(st.next)} of ${fmtBytes(st.size)}` : fmtBytes(f.size));
+      const cached = xfer.cache.get(f.name);
+      const st = cached?.size === f.size ? cached : null;
+      const queued = xfer.downloadQueue.some(job => job.name === f.name);
+      const active = connected && xfer.activeDownload?.name === f.name;
+      const status = el('span', {class: active ? 'meta file-download-progress' : 'meta'},
+        active ? (st?.next ? downloadProgress(st.next, st.size) : 'Starting…') :
+        st?.done ? 'Downloaded' : st?.next ? `Partial ${fmtBytes(st.next)} of ${fmtBytes(st.size)}` : fmtBytes(f.size));
       const actions = el('div', {class:'row'});
-      const dl = el('button', {class:'small'}, st?.next && !st.done ? 'Resume' : 'Download');
-      dl.addEventListener('click', async () => {
-        if (xfer.busy) return; xfer.busy = true; dl.disabled = true;
-        try {
-          const buf = await getFile(f, (n, s) => status.textContent = `${Math.floor(100 * n / s)}% of ${fmtBytes(s)}`);
-          log(`Downloaded ${f.name} (${fmtBytes(buf.length)}, checksum OK).`, 'ok');
-        } catch (e){ log(`${f.name}: ${e.message}`, 'err'); }
-        finally { xfer.busy = false; renderFiles(); }
-      });
-      if (!st?.done) actions.append(dl);
-      if (st?.done){
+      if (!st?.done){
+        const label = active ? 'Downloading…' : queued ? 'Queued' : st?.next ? 'Resume' : 'Download';
+        const dl = el('button', {class:'small', onclick: () => queueDownload(f)}, label);
+        dl.disabled = !canQueue || queued;
+        actions.append(dl);
+      } else {
         actions.append(
           el('button', {class:'small', onclick: () => saveBlob(new Blob([st.buf], {type:'application/octet-stream'}), f.name)}, 'Save .bin'),
           el('button', {class:'small primary', onclick: () => {
@@ -1502,25 +1587,34 @@
     }
   }
   function buildLogsPanel(){
-    const listBtn = el('button', {class:'small'}, 'List files');
-    const allBtn = el('button', {class:'small primary'}, 'Download all as CSV');
+    const listBtn = el('button', {class:'small list-files'}, 'List files');
+    const allBtn = el('button', {class:'small primary download-all'}, 'Download all as CSV');
     const progress = el('p', {class:'hint progress'});
     logsPanel = el('section', {class:'block b-yellow logs-panel'},
       el('div', {class:'blockhead'}, el('h2', {}, 'Logs on device'), el('div', {class:'row'}, listBtn, allBtn)),
       el('p', {class:'hint clockline'}),
       el('p', {class:'hint'}, 'Download all closes the file being written first, so the latest readings are included. Times are aligned to the phone clock using every clock sync.'),
-      progress, el('div', {class:'files'}));
+      el('p', {class:'hint download-queue', role:'status'}), progress, el('div', {class:'files'}));
     listBtn.addEventListener('click', async () => {
-      if (xfer.busy) return; xfer.busy = true; listBtn.disabled = true;
+      if (xfer.busy || !logConnected()) return;
+      const session = xfer.session;
+      xfer.busy = true; renderFiles();
       try { await listFiles(); log(`Device has ${xfer.files.length} closed log file(s).`, 'ok'); }
       catch (e){ log('List failed: ' + e.message, 'err'); }
-      finally { xfer.busy = false; listBtn.disabled = false; renderFiles(); }
+      finally {
+        xfer.busy = false;
+        renderFiles();
+        if (xfer.fileListReady || xfer.session !== session) void drainDownloads();
+      }
     });
     allBtn.addEventListener('click', async () => {
-      if (xfer.busy) return; xfer.busy = true; allBtn.disabled = true;
+      if (xfer.busy || !logConnected() || xfer.downloadQueue.length) return;
+      const session = xfer.session;
+      xfer.busy = true; renderFiles();
       try {
         progress.textContent = 'Closing the current file…';
         try { await rotateCurrent(); } catch (e){ log('Could not close the current file: ' + e.message, 'warn'); }
+        if (!logConnected(session)) throw new Error('disconnected');
         progress.textContent = 'Listing files…';
         const files = await listFiles(); renderFiles();
         const rows = [];
@@ -1534,13 +1628,14 @@
         progress.textContent = `Saved ${rows.length} readings from ${files.length} file(s).`;
         log(progress.textContent, 'ok');
       } catch (e){ progress.textContent = ''; log('Download all failed: ' + e.message, 'err'); }
-      finally { xfer.busy = false; allBtn.disabled = false; renderFiles(); }
+      finally { xfer.busy = false; renderFiles(); }
     });
     renderClockLine();
     return logsPanel;
   }
   async function setupLogs(){
     if (!(found[UUID.ctrl] && found[UUID.status] && found[UUID.data])){ logsPanel = null; return; }
+    const selected = device;
     for (const [c, handler, channel] of [[found[UUID.status], onStatus, 'status'], [found[UUID.data], onData, 'data']]){
       c.removeEventListener('characteristicvaluechanged', handler);
       c.addEventListener('characteristicvaluechanged', handler);
@@ -1552,10 +1647,13 @@
         return;
       }
     }
-    xfer.ready = true;
+    if (device !== selected || !selected.gatt.connected) return;
+    xfer.session = { device: selected };
     log('Subscribed to log status and data indications.', 'ok');
     const header = $('#panel-readings > .block');
     header.after(buildLogsPanel());
+    renderFiles();
+    void drainDownloads();
   }
 
   // ---------- init ----------
