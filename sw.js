@@ -3,9 +3,7 @@
 //   falls back to the cached copy when offline.
 // - Icons and manifest: cached at install.
 // - Google Fonts: cached the first time they load, then served from cache (works offline).
-// Bump VERSION when you change this file or the list of app files.
-const VERSION = 'v3';
-const APP_CACHE = `sibylle-app-${VERSION}`;
+const APP_CACHE = 'sibylle-app-lemon';
 const FONT_CACHE = 'sibylle-fonts';
 const APP_FILES = [
   './',
@@ -18,7 +16,7 @@ const APP_FILES = [
 ];
 
 self.addEventListener('install', event => {
-  event.waitUntil(caches.open(APP_CACHE).then(c => c.addAll(APP_FILES)).then(() => self.skipWaiting()));
+  event.waitUntil(caches.open(APP_CACHE).then(c => c.addAll(APP_FILES.map(url => new Request(url, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 // Delete every other cache, including ones from older app names and versions.
