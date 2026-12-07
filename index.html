@@ -7,7 +7,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
-<meta name="theme-color" content="#FDF8F1">
+<meta name="theme-color" content="#000000">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
@@ -23,33 +23,35 @@
     --pistachio:#D4DDB0; --olive-soft:#C5CC9A; --salmon:#F7B9A8; --peach:#FAD0C0; --lavender:#D8C8EC; --lilac:#E3D7F2;
     --cyan:#B8E6EA; --mint-soft:#C6EBDD; --rose:#F6C6D4; --lemon:#F8EDB4; --bg-vanilla:#FDF8F1; --text-cocoa:#5B4A42;
     /* roles */
-    --lime:var(--pistachio); --mint:var(--mint-soft); --yellow:var(--lemon); --lav:var(--lavender);
-    --pink:var(--rose); --blue:var(--cyan); --green:var(--olive-soft);
-    --ink:var(--text-cocoa); --bg:var(--bg-vanilla); --black:#000;
+    --ink:var(--text-cocoa); --bg:var(--bg-vanilla); --backdrop:#000;
     --sans:"Space Grotesk","Helvetica Neue",Helvetica,Arial,system-ui,sans-serif;
     --mono:"Space Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
   }
   *{box-sizing:border-box}
-  html,body{margin:0}
-  body{font:500 15px/1.4 var(--sans);color:var(--ink);background:var(--bg);min-height:100vh;
+  html,body{margin:0;background:var(--backdrop)}
+  body{font:500 15px/1.4 var(--sans);color:var(--ink);min-height:100vh;
     -webkit-font-smoothing:antialiased;font-feature-settings:"tnum" 1}
   ::selection{background:var(--ink);color:var(--bg)}
 
-  /* black device frame holding stacked blocks */
+  /* app container holding stacked blocks */
   .app{max-width:640px;margin:16px auto;background:var(--bg);border-radius:46px;padding:8px;
     display:flex;flex-direction:column;gap:6px}
   #tree{display:contents}
   @media (max-width:640px){
-    body{background:var(--bg)}
     .app{margin:0;border-radius:0;padding:6px;min-height:100vh}
   }
 
-  .block{position:relative;border-radius:30px;padding:20px 22px}
-  .b-lime{background:var(--lime)} .b-mint{background:var(--mint)} .b-pink{background:var(--pink)}
-  .b-blue{background:var(--blue)} .b-yellow{background:var(--yellow)} .b-green{background:var(--green)}
-  .b-lav{background:var(--lav)}
-  .b-cyan{background:var(--cyan)} .b-rose{background:var(--rose)} .b-olive{background:var(--olive-soft)}
-  .b-lilac{background:var(--lilac)} .b-peach{background:var(--peach)} .b-salmon{background:var(--salmon)}
+  .block{position:relative;border-radius:30px;padding:20px 22px;background:var(--bubble-color)}
+  .b-pistachio{--bubble-color:var(--bubble-pistachio,var(--pistachio))}
+  .b-mint-soft{--bubble-color:var(--bubble-mint-soft,var(--mint-soft))}
+  .b-lemon{--bubble-color:var(--bubble-lemon,var(--lemon))}
+  .b-lavender{--bubble-color:var(--bubble-lavender,var(--lavender))}
+  .b-cyan{--bubble-color:var(--bubble-cyan,var(--cyan))}
+  .b-rose{--bubble-color:var(--bubble-rose,var(--rose))}
+  .b-olive-soft{--bubble-color:var(--bubble-olive-soft,var(--olive-soft))}
+  .b-lilac{--bubble-color:var(--bubble-lilac,var(--lilac))}
+  .b-peach{--bubble-color:var(--bubble-peach,var(--peach))}
+  .b-salmon{--bubble-color:var(--bubble-salmon,var(--salmon))}
 
   /* header */
   .top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
@@ -87,7 +89,7 @@
   button.primary:hover:not(:disabled){background:#473932}
   button.small{padding:6px 14px;font-size:13.5px}
   button.active{background:var(--ink);color:#fff;display:inline-flex;align-items:center;gap:7px}
-  button.active::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--lime)}
+  button.active::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--pistachio)}
   button:disabled{opacity:.35;cursor:not-allowed}
 
   .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
@@ -156,15 +158,14 @@
   .panel[hidden]{display:none !important}
   /* folder tabs: the active tab is the same colour as the block below and flows into it */
   .tabs{display:flex;gap:3px;align-items:flex-end;justify-content:center;margin:4px 0 -6px;padding:0;position:relative;z-index:2}
-  .tabs [data-tab=config]{--tabc:var(--mint)} .tabs [data-tab=readings]{--tabc:var(--yellow)} .tabs [data-tab=logs]{--tabc:var(--lav)}
   .tabs button{position:relative;border:0;border-radius:18px 18px 0 0;padding:12px 22px 13px;font:500 15px var(--sans);
     color:rgba(91,74,66,.75);background:#EFE6DA}
   .tabs button:hover:not([aria-selected=true]){background:#E7DCCD;color:var(--ink)}
-  .tabs button[aria-selected=true]{background:var(--tabc);color:var(--ink);font-weight:600;padding-top:15px;border-radius:24px 24px 0 0;z-index:1}
+  .tabs button[aria-selected=true]{background:var(--bubble-color);color:var(--ink);font-weight:600;padding-top:15px;border-radius:24px 24px 0 0;z-index:1}
   .tabs button[aria-selected=true]::before,.tabs button[aria-selected=true]::after{
     content:"";position:absolute;bottom:0;width:18px;height:18px;pointer-events:none}
-  .tabs button[aria-selected=true]::before{left:-18px;background:radial-gradient(circle at 0 0,transparent 17.5px,var(--tabc) 18px)}
-  .tabs button[aria-selected=true]::after{right:-18px;background:radial-gradient(circle at 100% 0,transparent 17.5px,var(--tabc) 18px)}
+  .tabs button[aria-selected=true]::before{left:-18px;background:radial-gradient(circle at 0 0,transparent 17.5px,var(--bubble-color) 18px)}
+  .tabs button[aria-selected=true]::after{right:-18px;background:radial-gradient(circle at 100% 0,transparent 17.5px,var(--bubble-color) 18px)}
   .tabs button.alert span::after{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:#E5383B;margin-left:7px;vertical-align:2px}
   .tabs :focus-visible{outline-color:#fff}
   /* the block under the tabs: no connector dot, and the corner under a tab is squared off */
@@ -188,7 +189,6 @@
 
   /* ---------- night theme: grey fills, white type and lines, outlined tabs ---------- */
   html[data-theme=night]{
-    --lime:#2A2A2A; --mint:#2A2A2A; --pink:#2A2A2A; --blue:#2A2A2A; --yellow:#2A2A2A; --green:#2A2A2A; --lav:#2A2A2A;
     --pistachio:#2A2A2A; --olive-soft:#2A2A2A; --salmon:#2A2A2A; --peach:#2A2A2A; --lavender:#2A2A2A; --lilac:#2A2A2A;
     --cyan:#2A2A2A; --mint-soft:#2A2A2A; --rose:#2A2A2A; --lemon:#2A2A2A;
     --ink:#F2F2F2; --bg:#000; color-scheme:dark;
@@ -213,9 +213,9 @@
   /* bubbles traced white */
   [data-theme=night] .block{box-shadow:inset 0 0 0 1.5px #F2F2F2}
   /* active tab: outlined, dropped 1.5px so it covers the panel's top line, and its flares carry the line round the curve */
-  [data-theme=night] .tabs button[aria-selected=true]{background:var(--tabc);border-color:#F2F2F2;opacity:1;transform:translateY(2px)}
-  [data-theme=night] .tabs button[aria-selected=true]::before{background:radial-gradient(circle at .5px 0,transparent 16px,#F2F2F2 16px,#F2F2F2 17.5px,var(--tabc) 17.5px)}
-  [data-theme=night] .tabs button[aria-selected=true]::after{background:radial-gradient(circle at calc(100% - .5px) 0,transparent 16px,#F2F2F2 16px,#F2F2F2 17.5px,var(--tabc) 17.5px)}
+  [data-theme=night] .tabs button[aria-selected=true]{background:var(--bubble-color);border-color:#F2F2F2;opacity:1;transform:translateY(2px)}
+  [data-theme=night] .tabs button[aria-selected=true]::before{background:radial-gradient(circle at .5px 0,transparent 16px,#F2F2F2 16px,#F2F2F2 17.5px,var(--bubble-color) 17.5px)}
+  [data-theme=night] .tabs button[aria-selected=true]::after{background:radial-gradient(circle at calc(100% - .5px) 0,transparent 16px,#F2F2F2 16px,#F2F2F2 17.5px,var(--bubble-color) 17.5px)}
 
   @media (prefers-reduced-motion:reduce){
     *{transition:none !important;animation:none !important}
@@ -225,7 +225,7 @@
 </head>
 <body>
 <div class="app">
-  <header class="block b-lime first">
+  <header class="block b-pistachio first">
     <div class="top">
       <h1>Fleury-Sainte-Sibylle</h1>
       <div class="row">
@@ -241,13 +241,13 @@
   <div id="adapterWarn" class="block banner hidden" role="alert">Bluetooth looks turned off or unavailable on this device. Turn it on (and Location on Android), then reload.</div>
 
   <nav class="tabs" role="tablist" aria-label="Sections">
-    <button role="tab" id="tab-config" data-tab="config" aria-controls="panel-config" aria-selected="true"><span>Config</span></button>
-    <button role="tab" id="tab-readings" data-tab="readings" aria-controls="panel-readings" aria-selected="false"><span>Readings</span></button>
-    <button role="tab" id="tab-logs" data-tab="logs" aria-controls="panel-logs" aria-selected="false"><span>Logs</span></button>
+    <button class="b-mint-soft" role="tab" id="tab-config" data-tab="config" aria-controls="panel-config" aria-selected="true"><span>Config</span></button>
+    <button class="b-lemon" role="tab" id="tab-readings" data-tab="readings" aria-controls="panel-readings" aria-selected="false"><span>Readings</span></button>
+    <button class="b-lavender" role="tab" id="tab-logs" data-tab="logs" aria-controls="panel-logs" aria-selected="false"><span>Logs</span></button>
   </nav>
 
   <div class="panel" id="panel-config" role="tabpanel" aria-labelledby="tab-config">
-    <section class="block b-mint">
+    <section class="block b-mint-soft">
       <h2>Scan</h2>
       <label for="prefix">Device name starts with (leave blank to show all devices)</label>
       <input id="prefix" placeholder="Prefix" autocomplete="off">
@@ -277,7 +277,7 @@
       <p class="hint">Devices with a Current Time characteristic get this phone's time. Each sync is an anchor that lets downloaded logs be aligned to real time, including readings taken before the sync.</p>
     </section>
 
-    <section class="block b-yellow">
+    <section class="block b-lemon">
       <h2>Display</h2>
       <label for="endian">Byte order</label>
       <select id="endian">
@@ -296,20 +296,17 @@
   </div>
 
   <div class="panel" id="panel-readings" role="tabpanel" aria-labelledby="tab-readings" hidden>
-    <section class="block b-yellow">
+    <section class="block b-lemon">
       <div class="blockhead">
         <h2>Readings</h2>
-        <div class="row">
-          <button id="refreshBtn" class="small" disabled>Re-discover</button>
-          <button id="csvBtn" class="small" disabled>Download CSV (<span id="recCount">0</span>)</button>
-        </div>
+        <button id="refreshBtn" class="small" disabled>Re-discover</button>
       </div>
     </section>
-    <div id="tree"><div class="block b-lav empty">No device connected. Go to Config and tap Scan &amp; connect.</div></div>
+    <div id="tree"><div class="block b-lavender empty">No device connected. Go to Config and tap Scan &amp; connect.</div></div>
   </div>
 
   <div class="panel" id="panel-logs" role="tabpanel" aria-labelledby="tab-logs" hidden>
-    <section class="block b-lav">
+    <section class="block b-lavender">
       <div class="blockhead">
         <h2>Logs</h2>
         <div class="row">
@@ -418,7 +415,19 @@
   }
   const ts = () => new Date().toLocaleTimeString([], {hour12:false}) + '.' + String(new Date().getMilliseconds()).padStart(3,'0');
 
-  // ---------- tabs ----------
+  // ---------- bubble colors and tabs ----------
+  const bubblePalette = ['pistachio', 'mint-soft', 'lemon', 'lavender', 'cyan', 'rose', 'olive-soft', 'lilac', 'peach', 'salmon'];
+  const bubbleColors = [...bubblePalette];
+  function shuffleBubbleColors(){
+    // Swap with an earlier slot so every bubble gets a different color from the last view.
+    for (let i = bubbleColors.length - 1; i > 0; i--){
+      const j = Math.floor(Math.random() * i);
+      [bubbleColors[i], bubbleColors[j]] = [bubbleColors[j], bubbleColors[i]];
+    }
+    const style = $('.app').style;
+    bubblePalette.forEach((color, i) => style.setProperty(`--bubble-${color}`, `var(--${bubbleColors[i]})`));
+  }
+
   let currentTab = 'config';
   function showTab(name, focus = false){
     document.querySelectorAll('.tabs [role=tab]').forEach(t => {
@@ -428,7 +437,10 @@
       document.getElementById('panel-' + t.dataset.tab).hidden = !on;
       if (on && focus) t.focus();
     });
-    if (name !== currentTab) window.scrollTo({top: 0});
+    if (name !== currentTab){
+      shuffleBubbleColors();
+      window.scrollTo({top: 0});
+    }
     currentTab = name;
     if (name === 'readings') charts.forEach(f => f());
     if (name === 'logs'){ $('#tab-logs').classList.remove('alert'); const l = $('#log'); l.scrollTop = l.scrollHeight; }
@@ -778,31 +790,6 @@
     return new Uint8Array(clean.match(/../g)?.map(h => parseInt(h, 16)) || []);
   }
 
-  // ---------- data records (CSV) ----------
-  const records = [];
-  function record(kind, svcUuid, chrUuid, dv, decode){
-    const b = bytesOf(dv);
-    records.push({ time: new Date().toISOString(), kind, service: svcUuid, characteristic: chrUuid, hex: toHex(b), text: toText(b) ?? '', dv, decode });
-    if (records.length > 50000) records.shift();
-    $('#recCount').textContent = records.length;
-    $('#csvBtn').disabled = false;
-  }
-  function downloadCsv(){
-    const esc = v => `"${String(v).replace(/"/g, '""')}"`;
-    // value = the same number shown big on screen (declared format, or best guess); blank if not numeric
-    const valueOf = h => {
-      if (!Number.isFinite(h.num)) return '';
-      return String(h.label === 'f32' || h.label === 'float32' ? +h.num.toPrecision(7) : h.num);   // float32 holds ~7 significant digits
-    };
-    const rows = [['time','kind','service','characteristic','value','unit','hex','text'].join(',')]
-      .concat(records.map(r => { const h = r.decode(r.dv);
-        return [r.time, r.kind, r.service, r.characteristic, valueOf(h), h.unit || '', r.hex, r.text].map(esc).join(','); }));
-    const blob = new Blob([rows.join('\r\n')], {type:'text/csv'});
-    const a = el('a', {href: URL.createObjectURL(blob), download: `ble-log-${new Date().toISOString().replace(/[:.]/g,'-')}.csv`});
-    document.body.append(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-  }
-
   // ---------- BLE state ----------
   let device = null, server = null;
   let busy = false;
@@ -959,17 +946,16 @@
     catch (e) { if (e.name !== 'NotFoundError') log('getPrimaryServices failed: ' + errMsg(e), 'err'); }
 
     if (!services.length){
-      tree.append(el('div', {class:'block b-pink empty'},
+      tree.append(el('div', {class:'block b-rose empty'},
         'No accessible services found. If you know the device’s service UUID, add it under Extra service UUIDs in Config, then use Scan & connect again.'));
       log('No services visible with the current UUID list.', 'warn');
       return;
     }
     log(`Found ${services.length} service(s).`, 'ok');
 
-    const COLORS = ['b-cyan','b-rose','b-olive','b-lilac','b-peach','b-salmon'];
-    services.forEach((svc, i) => svc._color = COLORS[i % COLORS.length]);
-    for (const svc of services){
-      const details = el('details', {class:`block svc ${svc._color}`, open: true},
+    const serviceColors = ['b-cyan', 'b-rose', 'b-olive-soft', 'b-lilac', 'b-peach', 'b-salmon', 'b-lavender'];
+    for (const [i, svc] of services.entries()){
+      const details = el('details', {class:`block svc ${serviceColors[i % serviceColors.length]}`, open: true},
         el('summary', {}, el('span', {class:'icon', 'aria-hidden':'true'}),
           el('div', {}, el('div', {class:'name'}, serviceName(svc.uuid)), el('div', {class:'uuid'}, svc.uuid))));
       tree.append(details);
@@ -982,7 +968,7 @@
       let raw = null;
       for (const c of chars){
         found[c.uuid] = c;
-        const box = await buildChar(svc, c);
+        const box = await buildChar(c);
         if (PROTOCOL_CHARS.has(c.uuid)){
           if (!raw){ raw = el('details', {class:'raw'}, el('summary', {}, 'Raw log-transfer characteristics')); details.append(raw); }
           raw.append(box);
@@ -1001,7 +987,7 @@
     await setupLogs();
   }
 
-  async function buildChar(svc, c){
+  async function buildChar(c){
     const p = c.properties;
     const canWrite = p.write || p.writeWithoutResponse;
     const canNotify = p.notify || p.indicate;
@@ -1063,7 +1049,6 @@
       led.classList.remove('blink'); void led.offsetWidth; led.classList.add('blink');
       count++;
       meta.textContent = `${kind} at ${ts()}  ·  ${count} update${count > 1 ? 's' : ''}`;
-      if (!isStruct) record(kind, svc.uuid, c.uuid, dv, decode);
     };
 
     const doRead = async () => {
@@ -1590,7 +1575,7 @@
     const listBtn = el('button', {class:'small list-files'}, 'List files');
     const allBtn = el('button', {class:'small primary download-all'}, 'Download all as CSV');
     const progress = el('p', {class:'hint progress'});
-    logsPanel = el('section', {class:'block b-yellow logs-panel'},
+    logsPanel = el('section', {class:'block b-mint-soft logs-panel'},
       el('div', {class:'blockhead'}, el('h2', {}, 'Logs on device'), el('div', {class:'row'}, listBtn, allBtn)),
       el('p', {class:'hint clockline'}),
       el('p', {class:'hint'}, 'Download all closes the file being written first, so the latest readings are included. Times are aligned to the phone clock using every clock sync.'),
@@ -1681,7 +1666,6 @@
     $('#disconnectBtn').addEventListener('click', disconnect);
     $('#refreshBtn').addEventListener('click', async () => { if (server && device.gatt.connected && !xfer.busy) { await discover(); setConnectedUI(!!device.gatt.connected); } });
     $('#resetBtn').addEventListener('click', () => { $('#services').value = ''; store.set('ble.services', ''); });
-    $('#csvBtn').addEventListener('click', downloadCsv);
     $('#clearLog').addEventListener('click', () => { $('#log').textContent = ''; });
 
     const tabBtns = [...document.querySelectorAll('.tabs [role=tab]')];
@@ -1692,12 +1676,13 @@
         if (d){ e.preventDefault(); showTab(tabBtns[(i + d + tabBtns.length) % tabBtns.length].dataset.tab, true); }
       });
     });
+    shuffleBubbleColors();
     showTab('config');
+    window.addEventListener('pageshow', e => { if (e.persisted) shuffleBubbleColors(); });
 
     const themeBtn = $('#themeBtn');
     const applyTheme = t => {
       document.documentElement.dataset.theme = t;
-      document.querySelector('meta[name=theme-color]').content = t === 'night' ? '#000000' : '#FDF8F1';   // status bar colour
       themeBtn.textContent = t === 'night' ? 'Day' : 'Night';
       themeBtn.setAttribute('aria-pressed', t === 'night');
       store.set('ble.theme', t);
