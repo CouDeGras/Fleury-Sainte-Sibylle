@@ -186,6 +186,8 @@
   #log:empty::before{content:"Nothing logged yet.";opacity:.5}
   #log .err{color:#C0182B} #log .warn{color:#8A5A00} #log .ok{color:#0F7A3A}
   .empty{font-size:15px}
+  .ota-progress{margin-top:12px}
+  .ota-progress progress{flex:1;min-width:120px;max-width:320px;accent-color:var(--ink)}
 
   /* ---------- night theme: grey fills, white type and lines, outlined tabs ---------- */
   html[data-theme=night]{
@@ -293,6 +295,22 @@
         <option value="600">Last 10 minutes</option>
       </select>
     </section>
+
+    <section class="block b-peach">
+      <h2>Firmware update</h2>
+      <p id="otaTarget" class="hint">Connect to a device with BLE firmware updates.</p>
+      <label for="otaFile">Signed application firmware (.bin)</label>
+      <input id="otaFile" type="file" accept=".bin">
+      <div class="row actions">
+        <button id="otaUpload" class="primary" disabled>Upload update</button>
+        <button id="otaCancel" hidden>Cancel</button>
+      </div>
+      <div id="otaProgress" class="row ota-progress" hidden>
+        <progress id="otaBar" max="100" value="0" aria-label="Firmware upload progress"></progress>
+        <span id="otaPercent" class="meta" aria-hidden="true">0%</span>
+      </div>
+      <p id="otaStatus" class="hint" role="status"></p>
+    </section>
   </div>
 
   <div class="panel" id="panel-readings" role="tabpanel" aria-labelledby="tab-readings" hidden>
@@ -350,7 +368,8 @@
     '4fafc201-1fb5-459e-8fcc-c331914b26cc':'Arduino BLE_server example',
     'a0000000-0000-4000-8000-000000000000':'BLE UI example',
     '3cd23e80-5126-475e-a44c-0abe9882631e':'Mock sensor',
-    'c8110001-7a1e-4c50-9fd6-8f98eef40101':'CCS811 Logger'
+    'c8110001-7a1e-4c50-9fd6-8f98eef40101':'CCS811 Logger',
+    'c8110010-7a1e-4c50-9fd6-8f98eef40101':'CCS811 Firmware Update'
   };
   const CHAR_NAMES = {
     0x2A00:'Device Name', 0x2A01:'Appearance', 0x2A04:'Preferred Conn. Params',
@@ -823,15 +842,18 @@
   }
 
   function setConnectedUI(connected){
-    $('#reconnectBtn').disabled = !device || connected;
+    const updating = !!ota.active;
+    $('#scanBtn').disabled = updating;
+    $('#reconnectBtn').disabled = !device || connected || updating;
     $('#disconnectBtn').disabled = !connected && !reconnectTimer;
     $('#disconnectBtn').textContent = !connected && reconnectTimer ? 'Stop reconnecting' : 'Disconnect';
-    $('#refreshBtn').disabled = !connected;
-    document.querySelectorAll('#tree button, #tree input, #tree select').forEach(x => x.disabled = !connected);
+    $('#refreshBtn').disabled = !connected || updating;
+    document.querySelectorAll('#tree button, #tree input, #tree select').forEach(x => x.disabled = !connected || updating);
+    renderOta();
   }
 
   async function scan(){
-    if (busy) return;
+    if (busy || ota.active) return;
     const { uuids: extras, bad } = parseServices($('#services').value);
     if (bad.length) log(`Ignored invalid UUID entries: ${bad.join(', ')}`, 'warn');
     store.set('ble.services', $('#services').value);
@@ -854,6 +876,7 @@
       else log('requestDevice failed: ' + errMsg(e), 'err');
       return;
     }
+    if (ota.active) return;
     userDisconnected = false;
     cancelReconnect();
     if (device?.id === picked.id && device.gatt.connected) return;
@@ -875,7 +898,7 @@
   }
 
   async function connectGatt({ auto = false } = {}){
-    if (!device || busy) return;
+    if (!device || busy || ota.active) return;
     busy = true;
     if (!auto){ userDisconnected = false; clearTimeout(reconnectTimer); reconnectTimer = null; }
     setStatus(`${auto ? 'Reconnecting' : 'Connecting'} to ${device.name || 'device'}…`, 'busy');
@@ -908,6 +931,8 @@
   }
 
   function onDisconnected(){
+    ota.active?.interrupt?.(new Error('Device disconnected.'));
+    ota.endpoint = null;
     notifying.clear();
     clearInterval(clockTimer); clockTimer = null;
     resetLogConnection();
@@ -928,6 +953,8 @@
   }
 
   async function discover(){
+    ota.endpoint = null;
+    renderOta();
     const tree = $('#tree');
     tree.textContent = '';
     found = {}; deviceBootId = null; lastSync = null;
@@ -954,7 +981,8 @@
     log(`Found ${services.length} service(s).`, 'ok');
 
     const serviceColors = ['b-cyan', 'b-rose', 'b-olive-soft', 'b-lilac', 'b-peach', 'b-salmon', 'b-lavender'];
-    for (const [i, svc] of services.entries()){
+    const readingServices = services.filter(svc => svc.uuid !== OTA_UUID.service);
+    for (const [i, svc] of readingServices.entries()){
       const details = el('details', {class:`block svc ${serviceColors[i % serviceColors.length]}`, open: true},
         el('summary', {}, el('span', {class:'icon', 'aria-hidden':'true'}),
           el('div', {}, el('div', {class:'name'}, serviceName(svc.uuid)), el('div', {class:'uuid'}, svc.uuid))));
@@ -985,6 +1013,7 @@
     }
     await setupClock();
     await setupLogs();
+    await setupOta(services.find(svc => svc.uuid === OTA_UUID.service));
   }
 
   async function buildChar(c){
@@ -1172,6 +1201,190 @@
     return box;
   }
 
+  // ---------- CCS811 firmware updates ----------
+  const OTA_UUID = {
+    service: 'c8110010-7a1e-4c50-9fd6-8f98eef40101',
+    control: 'c8110011-7a1e-4c50-9fd6-8f98eef40101',
+    data: 'c8110012-7a1e-4c50-9fd6-8f98eef40101',
+    status: 'c8110013-7a1e-4c50-9fd6-8f98eef40101',
+  };
+  const OTA_OP = { begin: 1, finish: 2, abort: 3 };
+  const OTA_ERRORS = {
+    1: 'The device is busy.', 2: 'This connection is not authorized to update.',
+    3: 'The firmware size is invalid for this device.', 4: 'The device rejected the image or its signature.',
+    5: 'The device rejected the received data or checksum.', 6: 'The device could not write or activate the firmware.',
+    7: 'The update session is invalid.',
+  };
+  const OTA_MAX_IMAGE_BYTES = 0x180000;
+  const ota = { endpoint: null, active: null };
+
+  function otaReady(){
+    return !!(ota.endpoint && ota.endpoint.device === device && device.gatt.connected && !ota.active && !busy && !xfer.busy);
+  }
+
+  function renderOta(){
+    const fileInput = $('#otaFile');
+    const active = ota.active;
+    const supported = ota.endpoint?.device === device && !!device?.gatt.connected;
+    $('#otaTarget').textContent = supported ? `Device: ${device.name || device.id}` :
+      device?.gatt.connected ? 'Firmware update service unavailable on this connection.' : 'Connect to a device with BLE firmware updates.';
+    fileInput.disabled = !!active;
+    $('#otaUpload').disabled = !otaReady() || !fileInput.files.length;
+    const cancel = $('#otaCancel');
+    cancel.hidden = !active || !!active.finalizing;
+    cancel.disabled = !!active?.cancelled;
+  }
+
+  async function setupOta(service){
+    if (!service) return;
+    const selected = device;
+    try {
+      const chars = await gatt(() => service.getCharacteristics());
+      const control = chars.find(c => c.uuid === OTA_UUID.control && c.properties.write);
+      const data = chars.find(c => c.uuid === OTA_UUID.data && c.properties.write);
+      const status = chars.find(c => c.uuid === OTA_UUID.status && c.properties.indicate);
+      if (!control || !data || !status) throw new Error('Incomplete firmware update service.');
+      if (selected === device && selected.gatt.connected) ota.endpoint = { device: selected, control, data, status };
+    } catch (e){ log(`Firmware update unavailable: ${e.message}`, 'warn'); }
+    renderOta();
+  }
+
+  function otaStep(transfer, work, label, timeoutMs = 10000){
+    const link = transfer.endpoint.device.gatt;
+    if (!link.connected) throw new Error('Device disconnected.');
+    let timer;
+    return new Promise((resolve, reject) => {
+      transfer.interrupt = reject;
+      timer = setTimeout(() => {
+        reject(new Error(`${label} timed out.`));
+        if (link.connected) link.disconnect();
+      }, timeoutMs);
+      Promise.resolve().then(work).then(resolve, reject);
+    }).finally(() => {
+      clearTimeout(timer);
+      transfer.interrupt = null;
+    });
+  }
+
+  async function otaCommand(transfer, op, value, label, timeoutMs){
+    const { control, status } = transfer.endpoint;
+    const frame = new Uint8Array([op, ...u32le(transfer.id), ...(value === null ? [] : u32le(value))]);
+    let onReply;
+    const reply = new Promise(resolve => {
+      onReply = event => {
+        const packet = event.target.value;
+        if (packet.byteLength !== 10 || packet.getUint8(0) !== op || packet.getUint32(1, true) !== transfer.id) return;
+        resolve({ code: packet.getUint8(5), value: packet.getUint32(6, true) });
+      };
+    });
+    status.addEventListener('characteristicvaluechanged', onReply);
+    try {
+      const [, ack] = await otaStep(transfer, () => Promise.all([control.writeValueWithResponse(frame), reply]), label, timeoutMs);
+      return ack;
+    } finally { status.removeEventListener('characteristicvaluechanged', onReply); }
+  }
+
+  function otaAccepted(reply){
+    if (reply.code) throw new Error(OTA_ERRORS[reply.code] || `The device returned update error ${reply.code}.`);
+    return reply.value;
+  }
+
+  function otaProgress(percent){
+    $('#otaBar').value = percent;
+    $('#otaPercent').textContent = `${percent}%`;
+  }
+
+  async function uploadOta(){
+    const fileInput = $('#otaFile');
+    const file = fileInput.files[0];
+    if (!file || !otaReady()) return;
+    const note = $('#otaStatus');
+    const bar = $('#otaBar');
+    if (!/\.bin$/i.test(file.name) || file.size < 32 || file.size > OTA_MAX_IMAGE_BYTES){
+      note.textContent = 'Choose a signed ESP32 application .bin of up to 1.5 MiB.';
+      return;
+    }
+    const endpoint = ota.endpoint;
+    const transfer = { endpoint, id: crypto.getRandomValues(new Uint32Array(1))[0],
+      cancelled: false, interrupt: null, finalizing: false };
+    ota.active = transfer;
+    setConnectedUI(true);
+    renderFiles();
+    otaProgress(0);
+    $('#otaProgress').hidden = false;
+    note.textContent = 'Checking the selected file…';
+    try {
+      const image = new Uint8Array(await file.arrayBuffer());
+      if (image[0] !== 0xE9) throw new Error('The file does not have an ESP32 image header.');
+      const checksum = crc32(image);
+      await gatt(async () => {
+        let beginSent = false;
+        try {
+          if (transfer.cancelled) throw new Error('Cancelled.');
+          await otaStep(transfer, () => endpoint.status.startNotifications(), 'Subscribing to update status');
+          if (transfer.cancelled) throw new Error('Cancelled.');
+          note.textContent = 'Preparing the device update slot…';
+          beginSent = true;
+          const start = await otaCommand(transfer, OTA_OP.begin, image.length, 'Preparing the device', 45000);
+          if (start.code) beginSent = false;
+          const packetSize = otaAccepted(start);
+          if (packetSize < 20 || packetSize > 512) throw new Error('The device reported an invalid update packet size.');
+          note.textContent = `Uploading ${file.name}…`;
+          for (let offset = 0; offset < image.length;){
+            if (transfer.cancelled) throw new Error('Cancelled.');
+            const end = Math.min(offset + packetSize - 4, image.length);
+            const packet = new Uint8Array(4 + end - offset);
+            packet.set(u32le(offset));
+            packet.set(image.subarray(offset, end), 4);
+            await otaStep(transfer, () => endpoint.data.writeValueWithResponse(packet), 'Sending firmware');
+            offset = end;
+            const percent = Math.floor(100 * offset / image.length);
+            if (percent !== bar.value) otaProgress(percent);
+          }
+          if (transfer.cancelled) throw new Error('Cancelled.');
+          transfer.finalizing = true;
+          renderOta();
+          note.textContent = 'Waiting for the device to verify the firmware…';
+          const result = await otaCommand(transfer, OTA_OP.finish, checksum, 'Verifying firmware', 45000);
+          if (result.code) transfer.finalizing = false;
+          if (otaAccepted(result) !== image.length) throw new Error('The confirmed image size did not match the upload.');
+        } catch (e){
+          if (beginSent && !transfer.finalizing && endpoint.device.gatt.connected){
+            try { otaAccepted(await otaCommand(transfer, OTA_OP.abort, null, 'Aborting the update', 5000)); }
+            catch { if (endpoint.device.gatt.connected) endpoint.device.gatt.disconnect(); }
+          }
+          throw e;
+        }
+      });
+      ota.endpoint = null;
+      fileInput.value = '';
+      note.textContent = 'Firmware verified and staged. The device will reboot.';
+      log(note.textContent, 'ok');
+    } catch (e){
+      if (transfer.finalizing){
+        ota.endpoint = null;
+        note.textContent = `Update result unknown. Reconnect and check the running firmware. ${e.message}`;
+      } else if (transfer.cancelled){
+        note.textContent = 'Update cancelled.';
+      } else {
+        note.textContent = `Update failed. ${e.message}`;
+      }
+      log(note.textContent, transfer.cancelled ? 'warn' : 'err');
+    } finally {
+      ota.active = null;
+      setConnectedUI(!!device?.gatt.connected);
+      renderFiles();
+      void drainDownloads();
+    }
+  }
+
+  function cancelOta(){
+    if (!ota.active || ota.active.finalizing) return;
+    ota.active.cancelled = true;
+    $('#otaStatus').textContent = 'Cancelling the update…';
+    renderOta();
+  }
+
   // ---------- CCS811 logger: device clock + on-device log download ----------
   const UUID = {
     ctrl:'c8110002-7a1e-4c50-9fd6-8f98eef40101', status:'c8110003-7a1e-4c50-9fd6-8f98eef40101',
@@ -1217,7 +1430,7 @@
   }
   async function syncClock(reason){
     const cts = found[UUID.cts];
-    if (!cts || !device?.gatt.connected || !$('#clockSync').checked) return;
+    if (!cts || !device?.gatt.connected || !$('#clockSync').checked || ota.active) return;
     try {
       const lti = found[UUID.lti];
       if (lti){
@@ -1396,7 +1609,7 @@
     return size ? `${Math.floor(100 * received / size)}% of ${fmtBytes(size)}` : 'Downloading…';
   }
   function queueDownload(entry){
-    if (!logConnected() || !xfer.fileListReady || (xfer.busy && !xfer.activeDownload) ||
+    if (ota.active || !logConnected() || !xfer.fileListReady || (xfer.busy && !xfer.activeDownload) ||
         xfer.downloadQueue.some(job => job.name === entry.name)) return;
     xfer.downloadQueue.push({ name: entry.name, size: entry.size });
     if (xfer.busy) renderFiles();
@@ -1404,7 +1617,7 @@
   }
   async function drainDownloads(){
     const session = xfer.session;
-    if (!logConnected(session) || xfer.busy || !xfer.downloadQueue.length) return;
+    if (ota.active || !logConnected(session) || xfer.busy || !xfer.downloadQueue.length) return;
     xfer.busy = true;
     renderFiles();
     try {
@@ -1531,15 +1744,18 @@
     line.textContent = parts.join(' · ');
   }
   function renderFiles(){
+    renderOta();
     if (!logsPanel) return;
     const connected = logConnected();
-    const canQueue = connected && xfer.fileListReady && (!xfer.busy || xfer.activeDownload);
+    const available = connected && !ota.active;
+    const canQueue = available && xfer.fileListReady && (!xfer.busy || xfer.activeDownload);
     const pending = xfer.downloadQueue.length;
-    logsPanel.querySelector('.list-files').disabled = !connected || xfer.busy;
-    logsPanel.querySelector('.download-all').disabled = !connected || xfer.busy || pending > 0;
+    logsPanel.querySelector('.list-files').disabled = !available || xfer.busy;
+    logsPanel.querySelector('.download-all').disabled = !available || xfer.busy || pending > 0;
     const queueStatus = logsPanel.querySelector('.download-queue');
     queueStatus.hidden = !pending;
     queueStatus.textContent = !pending ? '' : !connected ? 'Download queue paused. Reconnect to resume.' :
+      ota.active ? 'Download queue paused during firmware update.' :
       !xfer.fileListReady ? (xfer.busy ? 'Checking files for queued downloads…' : 'Download queue paused. List files to resume.') :
       `${pending} file${pending === 1 ? '' : 's'} in the download queue.`;
     const list = logsPanel.querySelector('.files');
@@ -1581,7 +1797,7 @@
       el('p', {class:'hint'}, 'Download all closes the file being written first, so the latest readings are included. Times are aligned to the phone clock using every clock sync.'),
       el('p', {class:'hint download-queue', role:'status'}), progress, el('div', {class:'files'}));
     listBtn.addEventListener('click', async () => {
-      if (xfer.busy || !logConnected()) return;
+      if (ota.active || xfer.busy || !logConnected()) return;
       const session = xfer.session;
       xfer.busy = true; renderFiles();
       try { await listFiles(); log(`Device has ${xfer.files.length} closed log file(s).`, 'ok'); }
@@ -1593,7 +1809,7 @@
       }
     });
     allBtn.addEventListener('click', async () => {
-      if (xfer.busy || !logConnected() || xfer.downloadQueue.length) return;
+      if (ota.active || xfer.busy || !logConnected() || xfer.downloadQueue.length) return;
       const session = xfer.session;
       xfer.busy = true; renderFiles();
       try {
@@ -1664,9 +1880,16 @@
     $('#scanBtn').addEventListener('click', scan);
     $('#reconnectBtn').addEventListener('click', () => { cancelReconnect(); connectGatt(); });
     $('#disconnectBtn').addEventListener('click', disconnect);
-    $('#refreshBtn').addEventListener('click', async () => { if (server && device.gatt.connected && !xfer.busy) { await discover(); setConnectedUI(!!device.gatt.connected); } });
+    $('#refreshBtn').addEventListener('click', async () => { if (server && device.gatt.connected && !xfer.busy && !ota.active) { await discover(); setConnectedUI(!!device.gatt.connected); } });
     $('#resetBtn').addEventListener('click', () => { $('#services').value = ''; store.set('ble.services', ''); });
     $('#clearLog').addEventListener('click', () => { $('#log').textContent = ''; });
+    $('#otaFile').addEventListener('change', () => {
+      $('#otaStatus').textContent = '';
+      $('#otaProgress').hidden = true;
+      renderOta();
+    });
+    $('#otaUpload').addEventListener('click', uploadOta);
+    $('#otaCancel').addEventListener('click', cancelOta);
 
     const tabBtns = [...document.querySelectorAll('.tabs [role=tab]')];
     tabBtns.forEach((t, i) => {
