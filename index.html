@@ -299,7 +299,7 @@
     <section class="block b-peach">
       <h2>Firmware update</h2>
       <p id="otaTarget" class="hint">Connect to a device with BLE firmware updates.</p>
-      <label for="otaFile">Signed application firmware (.bin)</label>
+      <label for="otaFile">Application firmware (.bin)</label>
       <input id="otaFile" type="file" accept=".bin">
       <div class="row actions">
         <button id="otaUpload" class="primary" disabled>Upload update</button>
@@ -1210,8 +1210,8 @@
   };
   const OTA_OP = { begin: 1, finish: 2, abort: 3 };
   const OTA_ERRORS = {
-    1: 'The device is busy.', 2: 'This connection is not authorized to update.',
-    3: 'The firmware size is invalid for this device.', 4: 'The device rejected the image or its signature.',
+    1: 'The device is busy.',
+    3: 'The firmware size is invalid for this device.', 4: 'The device rejected the firmware image.',
     5: 'The device rejected the received data or checksum.', 6: 'The device could not write or activate the firmware.',
     7: 'The update session is invalid.',
   };
@@ -1301,7 +1301,7 @@
     const note = $('#otaStatus');
     const bar = $('#otaBar');
     if (!/\.bin$/i.test(file.name) || file.size < 32 || file.size > OTA_MAX_IMAGE_BYTES){
-      note.textContent = 'Choose a signed ESP32 application .bin of up to 1.5 MiB.';
+      note.textContent = 'Choose an ESP32-C3 application .bin of up to 1.5 MiB.';
       return;
     }
     const endpoint = ota.endpoint;
